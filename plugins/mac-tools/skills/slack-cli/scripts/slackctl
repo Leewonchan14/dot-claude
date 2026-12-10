@@ -13,19 +13,26 @@ Examples
   slackctl unread
   slackctl channels
   slackctl read general -n 10
+  slackctl read general --since 12/01 --until 12/03   # older history (scrolls back)
   slackctl thread general 1700000000.123456
+  slackctl thread 'https://x.slack.com/archives/C0123/p1700000000123456'
+  slackctl threads --unread
+  slackctl reminders                # To-dos + /remind list
+  slackctl remind me "text" "tomorrow at 9am" --yes
   slackctl activity                 # newest notifications
   slackctl activity --unread
+  slackctl activity open <item-id>
   slackctl activity mark <item-id> read|unread
   slackctl scheduled
   slackctl send @me "hello" --yes
-  slackctl schedule @me 14:05 "text" --yes
+  slackctl schedule @me 'tomorrow 14:05' "text" --yes   # up to 120 days ahead, >= 5 min from now
   slackctl react general 1700000000.123456 white_check_mark --yes
   slackctl react general 1700000000.123456 eyes --remove --yes
   slackctl reactions general 1700000000.123456      # who reacted (via ego-browser)
   slackctl read general -n 10 --who
 """
 import argparse
+import fcntl
 import hashlib
 import json
 import os
@@ -34,16 +41,50 @@ import subprocess
 import sys
 import time
 import unicodedata
+import urllib.parse
 from datetime import datetime, timedelta
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 SRC = os.path.join(HERE, "slack_ax.swift")
 CACHE = os.path.expanduser("~/Library/Caches/slackctl")
 KST_FMT = "%m/%d %H:%M"
+LOCK_FILE = os.path.join(CACHE, "lock")
+LOCK_WAIT = 300
 
 
 class SlackError(Exception):
     pass
+
+
+# ---------------- one command at a time ----------------
+# Every command drives the one Slack window (it switches views, opens panes and menus), so two slackctl
+# processes at once press each other's targets ("Home sidebar did not appear", "target not found: i:255").
+# A process-wide lock makes a second command wait for the first instead.
+
+def acquire_lock(wait=LOCK_WAIT):
+    os.makedirs(CACHE, exist_ok=True)
+    fh = open(LOCK_FILE, "a+")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        fh.seek(0)
+        holder = fh.read().strip()
+        print(f"slackctl: waiting for another slackctl to finish ({holder or 'unknown'})", file=sys.stderr)
+        end = time.time() + wait
+        while True:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.time() > end:
+                    raise SlackError(f"another slackctl has been driving Slack for over {wait}s ({holder}); "
+                                     "run slackctl commands one at a time")
+                time.sleep(0.3)
+    fh.seek(0)
+    fh.truncate()
+    fh.write(f"pid {os.getpid()}: slackctl {' '.join(sys.argv[1:])[:160]}")
+    fh.flush()
+    return fh  # held until the process exits
 
 
 # ---------------- helper binary ----------------
@@ -66,8 +107,13 @@ HELPER = None
 def ax(*args, parse=True):
     global HELPER
     HELPER = HELPER or helper_path()
-    r = subprocess.run([HELPER, *args], capture_output=True, text=True, timeout=60)
-    outp = r.stdout.strip()
+    for attempt in range(3):
+        r = subprocess.run([HELPER, *args], capture_output=True, text=True, timeout=60)
+        outp = r.stdout.strip()
+        if r.returncode == 11 and attempt < 2:  # "no Slack window is open": the window list blinks while Slack re-renders
+            time.sleep(1.0)
+            continue
+        break
     if r.returncode != 0:
         try:
             raise SlackError(json.loads(outp)["error"])
@@ -80,10 +126,44 @@ def dump():
     return ax("dump")
 
 
+def node_target(node):
+    """'i:<index>=<text>': the helper acts only if the element at that index still has that text."""
+    t = node.get("text")
+    return f"i:{node['i']}" + (f"={t}" if t else "")
+
+
+def relocate(node):
+    """After Slack re-rendered, the one element that looks like node (same role, classes, id and, except for
+    text fields, text). None when it is gone or ambiguous: never guess between two look-alike buttons."""
+    if not node.get("role"):
+        return None
+    field = node["role"] in ("AXTextArea", "AXTextField", "AXComboBox")
+    cands = [n for n in dump() if n["role"] == node.get("role") and cls(n) == cls(node) and n.get("id") == node.get("id")
+             and (field or n.get("text") == node.get("text"))]
+    return cands[0] if len(cands) == 1 else None
+
+
 def act(mode, target, *rest):
-    res = ax(mode, target, *rest)
+    """Perform an AX action. target: '#id', '~id-suffix', 'i:N', '=text', or a node dict from dump()
+    (checked against its text, so a press never lands on whatever moved into its index)."""
+    if isinstance(target, dict):
+        node = target
+        try:
+            res = ax(mode, node_target(node), *rest)
+        except SlackError as e:
+            if "target moved" not in str(e):
+                raise
+            again = relocate(node)
+            if not again:
+                raise SlackError(f"{mode} {node.get('text') or node.get('role')!r}: Slack re-rendered and the element "
+                                 "cannot be found again unambiguously; run the command again")
+            res = ax(mode, node_target(again), *rest)
+        label = node.get("text") or node.get("role") or "element"
+    else:
+        res = ax(mode, target, *rest)
+        label = target
     if not res.get("ok"):
-        raise SlackError(f"{mode} {target} failed")
+        raise SlackError(f"{mode} {label} failed")
     return res
 
 
@@ -132,10 +212,46 @@ def kst(ts):
 
 # ---------------- navigation ----------------
 
+def has_overlay(nodes):
+    return any("ReactModal__Overlay--after-open" in cls(n) or n["role"] == "AXMenu" for n in nodes)
+
+
+def dismiss_overlays():
+    """Close menus, popovers and dialogs left open in Slack (they hide the tab rail). Escape is sent only while
+    an overlay is open, because Escape on a bare conversation marks it read."""
+    for _ in range(3):
+        nodes = dump()
+        if not has_overlay(nodes):
+            return
+        close_popovers()
+        if has_overlay(dump()):
+            ax("key", "53")
+            time.sleep(0.5)
+
+
+def press_rail(tab):
+    """Press a tab of the left rail (home, dms, activity-inbox, later, …), clearing overlays that hide it."""
+    for attempt in range(3):
+        try:
+            act("press", f"#{tab}")
+            return
+        except SlackError as e:
+            if "target not found" not in str(e) or attempt == 2:
+                if "target not found" in str(e):
+                    raise SlackError(f"Slack's '{tab}' tab is not reachable; a dialog may be open in Slack "
+                                     "or the window may be too narrow to show the tab rail")
+                raise
+            dismiss_overlays()
+            time.sleep(0.5)
+
+
 def go_home():
-    act("press", "#home")
-    if not wait_for(lambda ns: any(n.get("id") == "Pdrafts" for n in ns)):
-        raise SlackError("Home sidebar did not appear")
+    for attempt in range(2):
+        press_rail("home")
+        if wait_for(lambda ns: any(n.get("id") == "Pdrafts" for n in ns)):
+            return
+        dismiss_overlays()
+    raise SlackError("Home sidebar did not appear")
 
 
 ROW_ID = re.compile(r"^[CDG][A-Z0-9]{6,}$")
@@ -181,17 +297,27 @@ def open_conv(query):
         box = next((n for n in nodes if n["role"] == "AXTextField" and "c-filter_input__input" in cls(n)), None)
         if not box:
             raise SlackError(f"conversation not found in sidebar: {query}")
-        act("focus", f"i:{box['i']}")
-        act("set", f"i:{box['i']}", "")
+        act("focus", box)
+        act("set", box, "")
         ax("type", query.lstrip("#@"))
         nodes = wait_for(lambda ns: find_row(sidebar_rows(ns), query) is not None, timeout=4) or dump()
         row = find_row(sidebar_rows(nodes), query)
         if not row:
             raise SlackError(f"conversation not found: {query}")
-    act("press", f"i:{row['i'] + 1}")  # the row itself ignores AXPress; its first child opens it
-    want = row["name"].split(",")[0]
-    wait_for(lambda ns: want.lower() in view_name().lower() or any("ql-editor" in cls(n) for n in ns), timeout=5)
+    want = row["name"].split(",")[0].strip().lower()
+    shown = lambda: want in view_name().lower() or (row["you"] and "(dm)" in title().lower() and want in title().lower())
+    for attempt in range(3):
+        if attempt:
+            go_home()
+            nodes = dump()
+            row = find_row(sidebar_rows(nodes), query) or row
+        act("press", f"i:{row['i'] + 1}")  # the row itself ignores AXPress; its first child opens it
+        if wait_for(lambda ns: shown(), timeout=5):
+            break
+    else:
+        raise SlackError(f"Slack did not switch to {row['name']} (still on {view_name()!r})")
     time.sleep(0.6)
+    settle_msgs(channel_msgs)
     return row
 
 
@@ -435,6 +561,206 @@ def message_nodes(nodes, thread=False):
     return out
 
 
+# ---------------- history: scrolling the virtual message lists ----------------
+# Slack renders only a window of about 10 messages. AXScrollToVisible on the oldest rendered message
+# scrolls it into view, which makes Slack load and render the older ones above it (no mouse, no focus).
+# Older windows are merged by ts. The newest one is reached the same way from the bottom.
+
+TS = re.compile(r"^\d{9,11}\.\d{6}$")
+
+
+def debug(*args):
+    if os.environ.get("SLACKCTL_DEBUG"):
+        print(f"[{time.strftime('%H:%M:%S')}]", *args, file=sys.stderr)
+
+
+def channel_msgs():
+    return message_nodes(dump())
+
+
+def pane_msgs():
+    return message_nodes(dump(), thread=True)
+
+
+def channel_target(ts):
+    return f"#message-list_{ts}"
+
+
+def pane_target(ts):
+    return f"~-thread-list-Thread_{ts}"
+
+
+def nudge(target, ts, up, how="key"):
+    """Move a message list one step: focus the edge message and send PageUp/PageDown to Slack's pid ('key'),
+    or AXScrollToVisible on it ('show', which does nothing when the message is already in view).
+    The key is sent only when Slack reports a message as the focused element: a key that lands in the
+    sidebar would switch conversations."""
+    try:
+        if how == "key":
+            act("focus", target(ts))
+            time.sleep(0.15)
+            if str(ax("attrs", target(ts)).get("AXFocused")) == "1":
+                ax("key", "116" if up else "121")
+                return
+        ax("show", target(ts))
+    except SlackError:
+        pass
+
+
+class ViewGuard:
+    """Raise if Slack's view changes while a list is being scrolled (never read another conversation)."""
+    def __init__(self):
+        self.want = view_name()
+
+    def check(self):
+        now = view_name()
+        if now != self.want:
+            raise SlackError(f"Slack's view changed from {self.want!r} to {now!r} while scrolling; stopped")
+
+
+def settle_msgs(get, timeout=3.0):
+    """Wait until the rendered window stops changing (right after a view opens it fills in over ~1 s)."""
+    end = time.time() + timeout
+    last = None
+    while True:
+        msgs = get()
+        key = [m["ts"] for m in msgs]
+        if key and key == last:
+            return msgs
+        if time.time() > end:
+            return msgs
+        last = key
+        time.sleep(0.5)
+
+
+def scroll_up(get, target, enough, max_steps=60):
+    """Scroll a message list up, merging the rendered windows, until enough(merged) is true or the start
+    (or Slack's history limit) is reached. Returns (messages oldest first, reached_start)."""
+    seen, top, stuck = {}, None, 0
+    guard = ViewGuard()
+    for step in range(max_steps + 1):
+        guard.check()
+        msgs = get()
+        for m in msgs:
+            seen[m["ts"]] = m
+        merged = sorted(seen.values(), key=lambda m: float(m["ts"]))
+        debug("scroll_up", step, len(msgs), msgs and msgs[0]["time"], msgs and msgs[-1]["time"], len(merged))
+        if enough(merged):
+            return merged, False
+        first = msgs[0]["ts"] if msgs else None
+        if first is not None and first != top:
+            top, stuck = first, 0
+        else:
+            stuck += 1
+            if stuck >= 4:
+                return merged, True
+        if step == max_steps:
+            break
+        if top:
+            nudge(target, top, up=True, how="show" if stuck % 2 else "key")
+        time.sleep(0.9 if stuck == 0 else 1.3)
+    return merged, False
+
+
+def scroll_to_latest(get, target, max_steps=80):
+    """Bring a message list back to its newest message (after scrolling up)."""
+    nodes = dump()
+    jump = next((n for n in nodes if n["role"] == "AXButton" and re.search(r"(?i)jump to (recent|present|newest|latest)", n.get("text") or "")), None)
+    if jump:
+        act("press", jump)
+        time.sleep(1.0)
+    last, stuck = None, 0
+    guard = ViewGuard()
+    for _ in range(max_steps):
+        guard.check()
+        msgs = get()
+        debug("to_latest", len(msgs), msgs and msgs[0]["time"], msgs and msgs[-1]["time"])
+        if msgs and msgs[-1]["ts"] == last:
+            stuck += 1
+            if stuck >= 3:
+                return
+        elif msgs:
+            last, stuck = msgs[-1]["ts"], 0
+        if last:
+            nudge(target, last, up=False, how="show" if stuck % 2 else "key")
+        time.sleep(0.7)
+
+
+def scroll_to_ts(get, target, ts, max_steps=80):
+    """Scroll the open list up until message ts is rendered. Returns the nodes, or None when the list has
+    passed ts without it (not in this conversation) or reached the start."""
+    want = float(ts)
+    top, stuck = None, 0
+    guard = ViewGuard()
+    for _ in range(max_steps):
+        guard.check()
+        nodes = dump()
+        msgs = message_nodes(nodes, thread=(get is pane_msgs))
+        if any(m["ts"] == ts for m in msgs):
+            return nodes
+        if msgs and float(msgs[0]["ts"]) < want:
+            return None
+        first = msgs[0]["ts"] if msgs else None
+        if first is not None and first != top:
+            top, stuck = first, 0
+        else:
+            stuck += 1
+            if stuck >= 4:
+                return None
+        if top:
+            nudge(target, top, up=True, how="show" if stuck % 2 else "key")
+        time.sleep(0.9 if stuck == 0 else 1.3)
+    return None
+
+
+def parse_when_arg(s, end_of_day=False):
+    """'2026-12-01', '12/01', '12/01 14:00', 'today', 'yesterday', '3d', '12h', '2w', or a message ts."""
+    s = (s or "").strip()
+    now = datetime.now()
+    if TS.match(s):
+        return datetime.fromtimestamp(float(s))
+    low = s.lower()
+    m = re.fullmatch(r"(\d+)\s*([hdw])", low)
+    if m:
+        n = int(m.group(1))
+        return now - {"h": timedelta(hours=n), "d": timedelta(days=n), "w": timedelta(weeks=n)}[m.group(2)]
+    day = None
+    if low in ("today", "오늘"):
+        day = now
+    elif low in ("yesterday", "어제"):
+        day = now - timedelta(days=1)
+    if day:
+        d = day.replace(hour=0, minute=0, second=0, microsecond=0)
+        return d + timedelta(days=1) - timedelta(seconds=1) if end_of_day else d
+    for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d", "%m/%d %H:%M", "%m/%d"):
+        try:
+            d = datetime.strptime(s, fmt)
+        except ValueError:
+            continue
+        if "%Y" not in fmt:
+            d = d.replace(year=now.year)
+            if d > now + timedelta(days=1):
+                d = d.replace(year=now.year - 1)
+        if end_of_day and "%H" not in fmt:
+            d = d + timedelta(days=1) - timedelta(seconds=1)
+        return d
+    raise SlackError(f"bad date {s!r}; use YYYY-MM-DD, MM/DD, 'MM/DD HH:MM', today, yesterday, 3d, 12h, 2w or a ts")
+
+
+LINK = re.compile(r"/archives/(?P<c>[CDG][A-Z0-9]{6,})/p(?P<ts>\d{16})(?:\?(?P<q>[^\s>]*))?")
+
+
+def parse_link(s):
+    """A Slack message link -> (channel id, message ts, parent ts or None)."""
+    m = LINK.search(s or "")
+    if not m:
+        return None
+    ts = m.group("ts")[:10] + "." + m.group("ts")[10:]
+    q = urllib.parse.parse_qs(m.group("q") or "")
+    parent = (q.get("thread_ts") or [None])[0]
+    return m.group("c"), ts, (parent if parent and parent != ts else None)
+
+
 def flexpane_start(nodes):
     return next((n["i"] for n in nodes if re.search(r"p-flexpane|threads_flexpane", cls(n))), None)
 
@@ -476,35 +802,68 @@ def open_thread_via_activity(channel, ts):
         return None
     k = next(j for j, n in enumerate(nodes) if n["i"] == it["i"])
     btn = next((s for s in subtree(nodes, k) if s.get("acts") and "AXPress" in s["acts"]), None)
-    act("press", f"i:{(btn or it)['i']}")
+    act("press", (btn or it))
     return wait_for(thread_shown(ts), timeout=6)
 
 
-def open_thread(conv, ts):
-    row = open_conv(conv)
-    nodes = dump()
-    k = next((n["i"] for n in nodes if n.get("id") == f"message-list_{ts}"), None)
-    if k is None:
-        # The channel view renders only a window of messages; a busy channel drops yesterday's parent.
-        got = open_thread_via_activity(row["id"], ts)
-        if got:
-            return got
-        nodes = dump()  # a mention of the parent itself jumps to it in the channel instead of opening the thread
-        k = next((n["i"] for n in nodes if n.get("id") == f"message-list_{ts}"), None)
-    if k is None:
-        raise SlackError(f"message {ts} is not rendered in {conv} and has no Activity notification; "
-                         "only recent messages and threads you are in can be reached")
+def press_thread_open(nodes, ts):
+    """Open the thread of the rendered parent ts: its 'N replies' / 'Reply to thread' button, else the menu."""
+    k = next(j for j, n in enumerate(nodes) if n.get("id") == f"message-list_{ts}")
     sub = subtree(nodes, k)
     btn = next((s for s in sub if s.get("acts") and re.search(r"\d+ repl", s.get("text") or "")), None) \
         or next((s for s in sub if s.get("acts") and s.get("text") == "Reply to thread"), None)
     if btn:
-        act("press", f"i:{btn['i']}")
+        act("press", btn)
     else:  # no replies yet: the hover-only "Reply to thread" button is not rendered, use the context menu
-        menu_pick(k, r"^Reply in thread")
-    nodes = wait_for(thread_shown(ts), timeout=5)
-    if not nodes:
+        menu_pick(nodes[k]["i"], r"^Reply in (thread|this thread)")
+
+
+def open_thread(conv, ts):
+    """Open the thread of parent ts in conv. Order: the parent as rendered; the parent after scrolling the
+    channel up to it (history); the thread's Activity notification (marks it read)."""
+    row = open_conv(conv)
+    nodes = dump()
+    rendered = lambda ns: any(n.get("id") == f"message-list_{ts}" for n in ns)
+    scrolled = False
+    if not rendered(nodes):
+        msgs = message_nodes(nodes)
+        if not msgs or float(msgs[0]["ts"]) > float(ts):
+            got = scroll_to_ts(channel_msgs, channel_target, ts)
+            scrolled = True
+            if got:
+                nodes = got
+    if not rendered(nodes):
+        got = open_thread_via_activity(row["id"], ts)
+        if got:
+            return got
+        nodes = dump()  # a mention of the parent itself jumps to it in the channel instead of opening the thread
+    if not rendered(nodes):
+        raise SlackError(f"message {ts} is not rendered in {conv} even after scrolling back to it, and has no "
+                         "Activity notification; check the ts (a reply's ts is not a thread parent) or pass the link")
+    for attempt in range(2):
+        press_thread_open(nodes, ts)
+        got = wait_for(thread_shown(ts), timeout=5)
+        if got:
+            break
+        dismiss_overlays()  # a menu or picker left open swallows the press
+        nodes = dump()
+        if not rendered(nodes):
+            nodes = scroll_to_ts(channel_msgs, channel_target, ts) or nodes
+    if not got:
         raise SlackError("thread pane did not open")
-    return nodes
+    if scrolled:
+        scroll_to_latest(channel_msgs, channel_target)  # leave the channel at its newest message
+        got = dump()
+    return got
+
+
+def thread_messages(parent, max_steps=60):
+    """Every message of the open thread pane, scrolling it up to the parent."""
+    def mine():
+        return [m for m in pane_msgs() if float(m["ts"]) >= float(parent)]
+    settle_msgs(mine)
+    msgs, _ = scroll_up(mine, pane_target, lambda ms: any(m["ts"] == parent for m in ms), max_steps)
+    return msgs
 
 
 def composer(nodes, in_thread=False):
@@ -522,7 +881,7 @@ def composer(nodes, in_thread=False):
 def fill_composer(text, in_thread=False):
     nodes = dump()
     ed = composer(nodes, in_thread)
-    act("set", f"i:{ed['i']}", text)
+    act("set", ed, text)
     time.sleep(0.6)
     nodes = dump()
     ed = composer(nodes, in_thread)
@@ -535,7 +894,7 @@ def clear_composer(in_thread=False):
     try:
         nodes = dump()
         ed = composer(nodes, in_thread)
-        act("set", f"i:{ed['i']}", "")
+        act("set", ed, "")
     except SlackError:
         pass
 
@@ -544,7 +903,7 @@ def close_popovers():
     nodes = dump()
     ov = next((n for n in nodes if "ReactModal__Overlay--after-open" in cls(n)), None)
     if ov:
-        act("press", f"i:{ov['i']}")
+        act("press", ov)
         time.sleep(0.5)
 
 
@@ -558,54 +917,181 @@ def menu_pick(target_i, label_re):
         labels = [n.get("text") for n in nodes if n["role"] == "AXMenuItem"]
         close_popovers()
         raise SlackError(f"menu has no {label_re!r}: {labels}")
-    act("press", f"i:{item['i']}")
+    act("press", item)
     time.sleep(0.8)
 
 
+# Slack's own limits for scheduled messages, measured in its Schedule dialog (2026-12-10): the date picker
+# allows today through today + 120 days, and the time field marks a time invalid when it is less than
+# about 4 minutes ahead (211 s ahead was rejected, 269 s accepted). slackctl asks for 5 minutes so the
+# time is still valid when the dialog has been filled in.
+SCHEDULE_MAX_DAYS = 120
+SCHEDULE_MIN_AHEAD = timedelta(minutes=5)
+MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
+          "November", "December"]
+
+
 def parse_time(s):
-    s = s.strip().upper().replace(".", "")
-    m = re.match(r"^(\d{1,2}):(\d{2})\s*(AM|PM)?$", s)
-    if not m:
-        raise SlackError(f"bad time {s!r}; use HH:MM (24h) or H:MM AM/PM")
-    h, mi, ap = int(m.group(1)), int(m.group(2)), m.group(3)
-    if ap:
-        h = h % 12 + (12 if ap == "PM" else 0)
+    """When to send: 'HH:MM' / 'H:MM PM' (today), 'tomorrow 9:00', 'mon 9:00' (next Monday), 'YYYY-MM-DD HH:MM',
+    'MM/DD HH:MM', '+30m', '+2h', '+1d'. Rejected here, before Slack is touched, when Slack would refuse it."""
+    raw = (s or "").strip()
     now = datetime.now()
-    when = now.replace(hour=h, minute=mi, second=0, microsecond=0)
-    if when < now + timedelta(minutes=2):
-        raise SlackError(f"{when:%H:%M} is less than 2 minutes from now; Slack rejects times that close")
+    low = raw.lower()
+    m = re.fullmatch(r"\+\s*(\d+)\s*([mhd])", low)
+    if m:
+        n = int(m.group(1))
+        when = now + {"m": timedelta(minutes=n), "h": timedelta(hours=n), "d": timedelta(days=n)}[m.group(2)]
+        when = when.replace(second=0, microsecond=0) + timedelta(minutes=1)  # whole minute, not earlier than asked
+    else:
+        day, rest = now.date(), raw
+        dm = re.match(r"^(\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}|today|tomorrow|mon|tue|wed|thu|fri|sat|sun)\s+(.+)$", low)
+        if dm:
+            d, rest = dm.group(1), raw[dm.end(1):].strip()
+            if d == "today":
+                day = now.date()
+            elif d == "tomorrow":
+                day = now.date() + timedelta(days=1)
+            elif d in ("mon", "tue", "wed", "thu", "fri", "sat", "sun"):
+                wd = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"].index(d)
+                day = now.date() + timedelta(days=(wd - now.weekday()) % 7 or 7)
+            elif "-" in d:
+                day = datetime.strptime(d, "%Y-%m-%d").date()
+            else:
+                mo, da = map(int, d.split("/"))
+                day = now.date().replace(month=mo, day=da)
+                if day < now.date():
+                    day = day.replace(year=day.year + 1)
+        tm = re.fullmatch(r"(\d{1,2}):(\d{2})\s*([AaPp][Mm])?", rest.replace(".", ""))
+        if not tm:
+            raise SlackError(f"bad time {raw!r}; use HH:MM, 'H:MM PM', 'tomorrow 09:00', 'mon 09:00', "
+                             "'YYYY-MM-DD HH:MM', 'MM/DD HH:MM' or +30m / +2h / +1d")
+        h, mi, ap = int(tm.group(1)), int(tm.group(2)), (tm.group(3) or "").upper()
+        if ap:
+            if not 1 <= h <= 12:
+                raise SlackError(f"bad hour in {raw!r}")
+            h = h % 12 + (12 if ap == "PM" else 0)
+        if h > 23 or mi > 59:
+            raise SlackError(f"bad time {raw!r}")
+        when = datetime(day.year, day.month, day.day, h, mi)
+    last_day = now.date() + timedelta(days=SCHEDULE_MAX_DAYS)
+    if when < now + SCHEDULE_MIN_AHEAD:
+        raise SlackError(f"{when:%Y-%m-%d %H:%M} is less than 5 minutes from now; Slack only accepts times at least "
+                         f"about 4 minutes ahead (earliest now: {(now + SCHEDULE_MIN_AHEAD):%H:%M})")
+    if when.date() > last_day:
+        raise SlackError(f"{when:%Y-%m-%d} is more than {SCHEDULE_MAX_DAYS} days ahead; Slack schedules messages "
+                         f"up to {last_day:%Y-%m-%d}")
     label = when.strftime("%I:%M %p").lstrip("0")
     return when, label
 
 
-def set_schedule_time(label):
-    """In an open 'Schedule message' dialog, type an exact time and submit."""
-    nodes = wait_for(lambda ns: any("p-schedule_message__time_picker" in cls(n) for n in ns), timeout=4)
+def day_label(d):
+    n = d.day
+    suf = "th" if 11 <= n % 100 <= 13 else {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
+    return f"{MONTHS[d.month - 1]} {n}{suf}, {d.year}"
+
+
+def open_custom_time(nodes):
+    """Press 'Custom time' in the open 'Schedule for later' menu until the Schedule dialog shows
+    (Slack ignores the first press now and then, leaving the menu open)."""
+    for _ in range(4):
+        time.sleep(0.3)
+        nodes = dump()
+        item = next((n for n in nodes if n["role"] == "AXMenuItem" and (n.get("text") or "").startswith("Custom time")), None)
+        if not item:
+            break
+        try:
+            act("press", f"i:{item['i']}=" + item["text"])
+        except SlackError as e:
+            if "target moved" in str(e):
+                continue
+            raise
+        got = wait_for(lambda ns: any("p-schedule_message__time_picker" in cls(n) for n in ns), timeout=3)
+        if got:
+            return got
+    if any("p-schedule_message__time_picker" in cls(n) for n in dump()):
+        return
+    raise SlackError("schedule dialog did not open")
+
+
+def set_schedule_date(day):
+    """Pick a day in the Schedule dialog's calendar (the date field does not take typed text)."""
+    nodes = dump()
+    field = next((n for n in nodes if (n.get("id") or "").endswith("-datepicker")), None)
+    if day == datetime.now().date():
+        if field and (field.get("text") or "") == "Today":
+            return
+    btn = next((n for n in nodes if n["role"] == "AXButton" and n.get("text") == "Open calendar"), None)
+    if not btn:
+        raise SlackError("date picker not found in the schedule dialog")
+    act("press", btn)
+    want_month = f"{MONTHS[day.month - 1]} {day.year}"
+    for _ in range(8):
+        nodes = wait_for(lambda ns: any(n["role"] == "AXTable" for n in ns), timeout=3)
+        if not nodes:
+            raise SlackError("calendar did not open")
+        month = next(n.get("text") for n in nodes if n["role"] == "AXTable")
+        if month == want_month:
+            break
+        shown = datetime.strptime(month, "%B %Y")
+        step = "Next month" if (day.year, day.month) > (shown.year, shown.month) else "Previous month"
+        act("press", next(n for n in nodes if n["role"] == "AXButton" and n.get("text") == step))
+        time.sleep(0.4)
+    else:
+        raise SlackError(f"calendar did not reach {want_month}")
+    label = day_label(day)
+    cell = next((n for n in nodes if "c-date_picker_calendar__date" in cls(n) and (n.get("text") or "").endswith(label)), None)
+    if not cell:
+        raise SlackError(f"{label} is not in Slack's calendar")
+    if "c-date_picker_calendar__date--disabled" in cls(cell):
+        raise SlackError(f"Slack does not allow scheduling on {label}")
+    act("press", cell)
+    time.sleep(0.6)
+
+
+def set_schedule_time(when_or_label):
+    """In an open 'Schedule message' dialog, set the day and exact time, then submit."""
+    when = when_or_label if isinstance(when_or_label, datetime) else None
+    label = when.strftime("%I:%M %p").lstrip("0") if when else when_or_label
+    nodes = wait_for(lambda ns: any("p-schedule_message__time_picker" in cls(n) for n in ns), timeout=6)
     if not nodes:
         raise SlackError("schedule dialog did not open")
+
+    def cancel(msg):
+        ns = dump()
+        c = next((n for n in ns if n["role"] == "AXButton" and n.get("text") == "Cancel"), None)
+        if c:
+            act("press", c)
+        raise SlackError(msg)
+
     def time_box(ns):
-        tp = next((n["i"] for n in ns if "p-schedule_message__time_picker" in cls(n)), None)
-        return next((n for n in ns if n["role"] == "AXComboBox" and (tp is None or n["i"] > tp)
-                     and re.search(r"\d{1,2}:\d{2}", n.get("text") or "")), None) \
-            or next((n for n in ns if n["role"] == "AXComboBox" and tp is not None and n["i"] > tp), None)
-    cb = time_box(nodes)
-    if not cb:
-        raise SlackError("time field not found in the schedule dialog")
-    act("focus", f"i:{cb['i']}")
-    act("set", f"i:{cb['i']}", "")
-    ax("type", label)
-    time.sleep(0.4)
-    ax("key", "36")
-    time.sleep(0.7)
-    nodes = dump()
-    cb = time_box(nodes) or {}
-    if norm_text(cb.get("text")) != label or "with_error" in cls(cb):
-        cancel = next((n for n in nodes if n["role"] == "AXButton" and n.get("text") == "Cancel"), None)
-        if cancel:
-            act("press", f"i:{cancel['i']}")
-        raise SlackError(f"Slack did not accept {label} (field shows {cb.get('text')!r})")
+        return next((n for n in ns if n["role"] == "AXComboBox" and (n.get("id") or "").startswith("time-picker")), None) \
+            or next((n for n in ns if n["role"] == "AXComboBox" and re.search(r"\d{1,2}:\d{2}", n.get("text") or "")), None)
+
+    if when:
+        try:
+            set_schedule_date(when.date())
+        except SlackError as e:
+            cancel(str(e))
+    for attempt in range(3):  # the field sometimes reads back its label while it re-renders: type it again
+        cb = time_box(dump())
+        if not cb:
+            cancel("time field not found in the schedule dialog")
+        act("focus", cb)
+        act("set", cb, "")
+        ax("type", label)
+        time.sleep(0.4)
+        ax("key", "36")
+        time.sleep(0.8)
+        nodes = dump()
+        cb = time_box(nodes) or {}
+        if norm_text(cb.get("text")) == label and "invalid" not in cls(cb) and "with_error" not in cls(cb):
+            break
+        if "invalid" in cls(cb):
+            cancel(f"Slack marked {label} invalid (it must be at least about 4 minutes ahead)")
+    else:
+        cancel(f"Slack did not take {label} (field shows {cb.get('text')!r})")
     btn = next(n for n in nodes if n["role"] == "AXButton" and n.get("text") == "Schedule Message")
-    act("press", f"i:{btn['i']}")
+    act("press", btn)
     if not wait_for(lambda ns: not any("p-schedule_message__time_picker" in cls(n) for n in ns), timeout=4):
         raise SlackError("schedule dialog stayed open")
 
@@ -637,34 +1123,78 @@ def cmd_unread(a):
 
 
 def cmd_read(a):
-    row = open_conv(a.conversation)
-    msgs = message_nodes(dump())
+    conv = a.conversation
+    link = parse_link(conv)
+    if link:
+        conv = link[0]
+    since = parse_when_arg(a.since) if a.since else None
+    until = parse_when_arg(a.until, end_of_day=True) if a.until else None
+    limit = a.limit if a.limit is not None else (None if since else 20)
+    row = open_conv(conv)
+    scroll_to_latest(channel_msgs, channel_target)  # a conversation reopens where it was last scrolled
+
+    def window(ms):
+        return [m for m in ms if (not since or kst_dt(m["ts"]) >= since) and (not until or kst_dt(m["ts"]) <= until)]
+
+    def enough(ms):
+        if since and ms and kst_dt(ms[0]["ts"]) < since:
+            return True
+        if limit and len(window(ms)) >= limit and (not since):
+            return True
+        return False
+
+    msgs, reached = scroll_up(channel_msgs, channel_target, enough, max_steps=a.max_scroll)
+    scrolled_back = bool(msgs) and len(msgs) > len(channel_msgs())
+    msgs = window(msgs)
+    if limit:
+        msgs = msgs[-limit:]
     for m in msgs:
         m.pop("i", None)
-    msgs = msgs[-a.limit:] if a.limit else msgs
+    if scrolled_back:
+        scroll_to_latest(channel_msgs, channel_target)
     if a.who:
         attach_who(msgs, row["id"])
-    return {"conversation": view_name(), "messages": msgs,
-            "note": "only messages Slack has rendered are visible (recent ones)"}
+    out = {"conversation": view_name(), "messages": msgs, "reachedStart": reached}
+    if reached:
+        out["note"] = "scrolled to the start of what Slack shows (the conversation's beginning or the plan's history limit)"
+    elif not since and limit and len(msgs) < limit:
+        out["note"] = f"stopped after {a.max_scroll} scroll steps; raise --max-scroll for more"
+    return out
+
+
+def kst_dt(ts):
+    return datetime.fromtimestamp(float(ts))
+
+
+def thread_args(a):
+    """(conversation, parent ts) from 'thread <conv> <ts>' or 'thread <link>'."""
+    link = parse_link(a.conversation)
+    if link:
+        channel, ts, parent = link
+        return channel, parent or ts
+    if not a.ts:
+        raise SlackError("give the parent ts (ts=… from slackctl read) or a Slack message link")
+    return a.conversation, a.ts
 
 
 def cmd_thread(a):
+    conv, ts = thread_args(a)
     try:
-        nodes = open_thread(a.conversation, a.ts)
+        open_thread(conv, ts)
     except SlackError as e:
         if a.no_web or "is not rendered" not in str(e):
             raise
-        # Neither the channel view nor Activity reaches it: read it in the web client instead.
-        msgs = web_thread(conv_id(a.conversation), a.ts)
+        # Neither the channel view (even scrolled back) nor Activity reaches it: read it in the web client.
+        msgs = web_thread(conv_id(conv), ts)
         if a.who:
-            attach_who(msgs, conv_id(a.conversation), parent=a.ts)
-        return {"conversation": a.conversation, "thread": a.ts, "messages": msgs, "source": "web client (ego-browser)"}
-    msgs = message_nodes(nodes, thread=True)
+            attach_who(msgs, conv_id(conv), parent=ts)
+        return {"conversation": conv, "thread": ts, "messages": msgs, "source": "web client (ego-browser)"}
+    msgs = thread_messages(ts)
     for m in msgs:
         m.pop("i", None)
     if a.who:
-        attach_who(msgs, conv_id(a.conversation), parent=a.ts)
-    return {"conversation": view_name(), "thread": a.ts, "messages": msgs}
+        attach_who(msgs, conv_id(conv), parent=ts)
+    return {"conversation": view_name(), "thread": ts, "messages": msgs}
 
 
 def conv_id(query):
@@ -680,17 +1210,9 @@ def conv_id(query):
 
 
 def cmd_reactions(a):
-    if a.thread:
-        nodes = open_thread(a.conversation, a.thread)
-        msgs = message_nodes(nodes, thread=True)
-        channel = conv_id(a.conversation)
-    else:
-        row = open_conv(a.conversation)
-        msgs = message_nodes(dump())
-        channel = row["id"]
-    m = next((x for x in msgs if x["ts"] == a.ts), None)
-    if not m:
-        raise SlackError(f"message {a.ts} is not rendered")
+    nodes, m = find_message(a)
+    channel = conv_id(a.conversation)
+    m = dict(m)
     m.pop("i", None)
     if m["reactions"]:
         attach_who([m], channel, parent=a.thread)
@@ -698,18 +1220,50 @@ def cmd_reactions(a):
             "reactions": m["reactions"], **({"whoError": m["whoError"]} if m.get("whoError") else {})}
 
 
+ACTIVITY_TABS = {"all": "Av01", "dms": "Av02", "mentions": "Av03", "threads": "Av04"}
+
+
 def activity_open(tab):
-    act("press", "#activity-inbox")
-    wait_for(lambda ns: any(n.get("id") == "Av01" for n in ns), timeout=5)
-    act("press", {"all": "#Av01", "dms": "#Av02", "mentions": "#Av03", "threads": "#Av04"}[tab])
-    time.sleep(1.0)
+    """Open Activity on one tab and wait until that tab is the selected one."""
+    press_rail("activity-inbox")
+    if not wait_for(lambda ns: any(n.get("id") == "Av01" for n in ns), timeout=6):
+        dismiss_overlays()
+        press_rail("activity-inbox")
+        if not wait_for(lambda ns: any(n.get("id") == "Av01" for n in ns), timeout=6):
+            raise SlackError("Activity did not open")
+    tid = ACTIVITY_TABS[tab]
+    act("press", f"#{tid}")
+    if not wait_for(lambda ns: any(n.get("id") == tid and n.get("val") == 1 for n in ns), timeout=4):
+        raise SlackError(f"Activity tab {tab!r} did not get selected")
+    time.sleep(0.8)
+    return dump()
+
+
+def activity_ref(item_id):
+    """Where an Activity item points: 'at_user-C…-1700.1-1699.9' -> channel, ts of the message, thread parent."""
+    parts = item_id.split("-")
+    channel = next((p for p in parts if ROW_ID.match(p)), None)
+    tss = [p for p in parts if TS.match(p)]
+    ref = {"channel": channel}
+    if parts[0].startswith("thread") and tss:
+        ref["thread"] = tss[0]
+    elif len(tss) >= 2:
+        ref["ts"], ref["thread"] = tss[0], tss[1]
+    elif tss:
+        ref["ts"] = tss[0]
+    return {k: v for k, v in ref.items() if v}
 
 
 def activity_items(nodes):
     items = []
-    for n in nodes:
+    for k, n in enumerate(nodes):
         if n["role"] == "AXGroup" and "c-virtual_list__item" in cls(n) and n.get("id") and n.get("text"):
-            items.append({"id": n["id"], "kind": n["id"].split("-")[0], "text": n["text"], "i": n["i"]})
+            sub = subtree(nodes, k)
+            labels = {s.get("text") for s in sub if s["role"] == "AXButton"}
+            # Unread items are labelled "New mention from …" / "New, …"; the read/unread buttons render only on hover.
+            unread = True if "Mark as read" in labels or n["text"].startswith("New") else False
+            items.append({"id": n["id"], "kind": n["id"].split("-")[0], "text": n["text"], "unread": unread,
+                          **activity_ref(n["id"]), "i": n["i"]})
     return items
 
 
@@ -717,52 +1271,170 @@ def filter_checkbox(nodes):
     return next((n for n in nodes if n["role"] == "AXCheckBox" and n.get("text") == "Filter unreads"), None)
 
 
+def activity_find(item_id, tab, pages=8):
+    """The rendered Activity item item_id, scrolling the list down a few pages. Returns (nodes, item)."""
+    seen = set()
+    for _ in range(pages):
+        nodes = dump()
+        items = activity_items(nodes)
+        hit = next((x for x in items if x["id"] == item_id), None)
+        if hit:
+            return nodes, hit
+        before = len(seen)
+        seen.update(x["id"] for x in items)
+        if not items or len(seen) == before:
+            break
+        ax("show", f"#{items[-1]['id']}")
+        time.sleep(0.9)
+    raise SlackError(f"activity item not found in the {tab} tab: {item_id} (list it again with 'slackctl activity')")
+
+
 def cmd_activity(a):
     if a.action == "mark":
         return activity_mark(a)
-    activity_open(a.tab)
-    nodes = dump()
+    if a.action == "open":
+        return activity_open_item(a)
+    nodes = activity_open(a.tab)
     toggled = False
     if a.unread:
         cb = filter_checkbox(nodes)
         if cb and not cb.get("val"):
-            act("press", f"i:{cb['i']}")
+            act("press", cb)
             toggled = True
             time.sleep(1.2)
     seen = {}
-    for _ in range(8):
-        nodes = dump()
-        before = len(seen)
-        for it in activity_items(nodes):
-            seen.setdefault(it["id"], it)
-        if len(seen) >= a.limit or (len(seen) == before and _ > 0):
-            break
-        items = activity_items(nodes)
-        if items:
-            ax("show", f"i:{items[-1]['i']}")
-            time.sleep(0.9)
-    header = next((n.get("text") for n in nodes if n.get("id") == "Av01"), "")
-    if toggled:
-        cb = filter_checkbox(dump())
-        if cb:
-            act("press", f"i:{cb['i']}")
+    try:
+        for step in range(12):
+            nodes = dump()
+            before = len(seen)
+            items = activity_items(nodes)
+            for it in items:
+                seen.setdefault(it["id"], it)
+            if len(seen) >= a.limit or (len(seen) == before and step > 0):
+                break
+            if items:
+                ax("show", f"#{items[-1]['id']}")
+                time.sleep(0.9)
+        header = next((n.get("text") for n in nodes if n.get("id") == "Av01"), "")
+        tab_label = next((n.get("text") for n in nodes if n.get("id") == ACTIVITY_TABS[a.tab]), a.tab)
+    finally:
+        if toggled:
+            cb = filter_checkbox(dump())
+            if cb and cb.get("val"):
+                act("press", cb)
     items = list(seen.values())[: a.limit]
+    if a.unread:
+        items = [it for it in items if it["unread"] is not False]
     for it in items:
         it.pop("i", None)
-    return {"tab": a.tab, "header": header, "unreadOnly": a.unread, "items": items}
+    return {"tab": a.tab, "tabLabel": tab_label, "header": header, "unreadOnly": a.unread, "items": items}
 
 
 def activity_mark(a):
     if not a.item or a.state not in ("read", "unread"):
         raise SlackError("usage: slackctl activity mark <item-id> read|unread")
     activity_open(a.tab)
-    nodes = dump()
-    it = next((x for x in activity_items(nodes) if x["id"] == a.item), None)
-    if not it:
-        raise SlackError(f"activity item not rendered: {a.item}")
-    menu_pick(it["i"], r"^Mark (as )?read" if a.state == "read" else r"^Mark (as )?unread")
-    close_popovers()
-    return {"item": a.item, "marked": a.state, "header": next((n.get("text") for n in dump() if n.get("id") == "Av01"), "")}
+    nodes, it = activity_find(a.item, a.tab)
+    k = next(j for j, n in enumerate(nodes) if n["i"] == it["i"])
+    want = "Mark as read" if a.state == "read" else "Mark as unread"
+    btn = next((s for s in subtree(nodes, k) if s["role"] == "AXButton" and s.get("text") == want), None)
+    if it["unread"] is (a.state == "unread"):
+        return {"item": a.item, "marked": a.state, "changed": False, "note": f"already {a.state}"}
+    if btn:
+        act("press", btn)
+        time.sleep(0.8)
+    else:
+        menu_pick(it["i"], r"^Mark (as )?read" if a.state == "read" else r"^Mark (as )?unread")
+        close_popovers()
+    now = next((x for x in activity_items(dump()) if x["id"] == a.item), None)
+    return {"item": a.item, "marked": a.state, "changed": True,
+            "unreadNow": now and now["unread"],
+            "header": next((n.get("text") for n in dump() if n.get("id") == "Av01"), "")}
+
+
+def activity_open_item(a):
+    """Press an Activity item: Slack opens its conversation or thread (and marks the item read)."""
+    if not a.item:
+        raise SlackError("usage: slackctl activity open <item-id>")
+    activity_open(a.tab)
+    nodes, it = activity_find(a.item, a.tab)
+    k = next(j for j, n in enumerate(nodes) if n["i"] == it["i"])
+    btn = next((s for s in subtree(nodes, k) if s.get("acts") and "AXPress" in s["acts"]), None)
+    act("press", (btn or it))
+    ref = activity_ref(a.item)
+    out = {"item": a.item, **ref}
+    if ref.get("thread"):
+        got = wait_for(thread_shown(ref["thread"]), timeout=6)
+        if got:
+            msgs = thread_messages(ref["thread"])
+            for m in msgs:
+                m.pop("i", None)
+            out.update({"opened": "thread", "conversation": view_name(), "messages": msgs})
+            return out
+    time.sleep(1.5)
+    msgs = settle_msgs(channel_msgs)
+    for m in msgs:
+        m.pop("i", None)
+    out.update({"opened": "conversation", "conversation": view_name(), "messages": msgs})
+    return out
+
+
+# ---------------- Threads view ----------------
+
+def cmd_threads(a):
+    """Threads you are in (Home → Threads), newest activity first, with the replies Slack shows for each."""
+    go_home()
+    row = next((n for n in dump() if n.get("id") == "Vall_threads"), None)
+    if not row:
+        raise SlackError("Threads row not found in the sidebar")
+    act("press", f"i:{row['i'] + 1}")
+    if not wait_for(lambda ns: any((n.get("id") or "").startswith("threads_view_root-") for n in ns), timeout=8):
+        raise SlackError("Threads view did not load (or you are in no threads)")
+    found = {}
+    order = []
+    for step in range(a.max_scroll):
+        nodes = dump()
+        before = len(found)
+        last_id = None
+        for k, n in enumerate(nodes):
+            nid = n.get("id") or ""
+            m = re.match(r"^threads_view_(heading|root|divider)-([CDG][A-Z0-9]+)-(\d+\.\d+)", nid) \
+                or re.match(r"^threads_view_()([CDG][A-Z0-9]+)-(\d+\.\d+)-(\d+\.\d+)$", nid)
+            if not m:
+                continue
+            last_id = nid
+            part, channel, parent = m.group(1), m.group(2), m.group(3)
+            key = f"{channel}-{parent}"
+            t = found.get(key)
+            if not t:
+                t = found[key] = {"channel": channel, "thread": parent, "conversation": None, "root": None,
+                                  "replies": {}, "unread": False}
+                order.append(key)
+            if part == "heading":
+                texts = [s.get("text") for s in subtree(nodes, k) if s["role"] == "AXStaticText" and s.get("text")]
+                t["conversation"] = t["conversation"] or (texts[0] if texts else None)
+            elif part == "root":
+                sender, body, meta = parse_desc(n.get("text"))
+                t["root"] = {"time": kst(parent), "sender": sender, "text": body}
+            elif part == "divider":
+                t["unread"] = True
+            else:
+                ts = m.group(4)
+                sender, body, meta = parse_desc(n.get("text"))
+                t["replies"][ts] = {"ts": ts, "time": kst(ts), "sender": sender, "text": body}
+        if len(order) >= a.limit or (len(found) == before and step > 0) or not last_id:
+            break
+        ax("show", f"#{last_id}")
+        time.sleep(1.0)
+    out = []
+    for key in order[: a.limit]:
+        t = found[key]
+        t["replies"] = sorted(t["replies"].values(), key=lambda r: float(r["ts"]))
+        if a.unread and not t["unread"]:
+            continue
+        out.append(t)
+    return {"threads": out, "note": "Slack shows only the latest replies of each thread here; "
+                                    "read a whole thread with 'slackctl thread <channel> <thread>'"}
 
 
 def scheduled_open():
@@ -770,7 +1442,7 @@ def scheduled_open():
     act("press", "i:%d" % (next(n["i"] for n in dump() if n.get("id") == "Pdrafts") + 1))
     nodes = wait_for(lambda ns: any(n["role"] == "AXRadioButton" and (n.get("text") or "").startswith("Scheduled") for n in ns), timeout=5)
     tab = next(n for n in nodes if n["role"] == "AXRadioButton" and (n.get("text") or "").startswith("Scheduled"))
-    act("press", f"i:{tab['i']}")
+    act("press", tab)
     time.sleep(1.2)
     return dump()
 
@@ -804,21 +1476,21 @@ def cmd_scheduled(a):
         if not a.yes:
             return {"dryRun": True, "reschedule": preview, "to": label}
         btn = next(s for s in sub if s.get("text") == "Reschedule message")
-        act("press", f"i:{btn['i']}")
-        set_schedule_time(label)
+        act("press", btn)
+        set_schedule_time(when)
         wait_for(lambda ns: any(x["id"] == pick["id"] and label in x["when"] for x in scheduled_items(ns)), timeout=4)
         return {"rescheduled": preview["id"], "now": [x["when"] for x in scheduled_items(dump()) if x["id"] == pick["id"]]}
     if a.action == "delete":
         if not a.yes:
             return {"dryRun": True, "delete": preview}
         more = next(s for s in sub if s.get("text") == "More actions")
-        act("press", f"i:{more['i']}")
+        act("press", more)
         nodes = wait_for(lambda ns: any(n["role"] == "AXMenuItem" and re.match(r"^Delete", n.get("text") or "") for n in ns), timeout=3)
         item = next(n for n in nodes if n["role"] == "AXMenuItem" and re.match(r"^Delete", n.get("text") or ""))
-        act("press", f"i:{item['i']}")
+        act("press", item)
         nodes = wait_for(lambda ns: any(n["role"] == "AXButton" and n.get("text") == "Delete" for n in ns), timeout=3)
         if nodes:
-            act("press", "i:%d" % next(n["i"] for n in nodes if n["role"] == "AXButton" and n.get("text") == "Delete"))
+            act("press", next(n for n in nodes if n["role"] == "AXButton" and n.get("text") == "Delete"))
             time.sleep(1.0)
         left = [x["id"] for x in scheduled_items(dump())]
         return {"deleted": pick["id"], "stillListed": pick["id"] in left}
@@ -833,12 +1505,20 @@ def cmd_send(a):
         open_thread(a.conversation, a.thread)
     else:
         open_conv(a.conversation)
+    slash = a.text.lstrip().startswith("/") and not a.thread
+    before = max([float(m["ts"]) for m in channel_msgs()] or [0]) if slash else 0
     nodes, ed = fill_composer(a.text, in_thread=bool(a.thread))
     btn = next((n for n in nodes if n["i"] > ed["i"] and n["role"] == "AXButton" and n.get("text") == "Send now"), None)
     if not btn:
         clear_composer(bool(a.thread))
         raise SlackError("send button not found")
-    act("press", f"i:{btn['i']}")
+    act("press", btn)
+    if slash:
+        # A slash command is not posted as your message; Slackbot (or the app) answers, often only to you.
+        got = wait_for(lambda ns: (lambda r: r and (r[0]["text"] or "").strip())(slackbot_after(ns, before)), timeout=8)
+        reply = slackbot_after(got, before)[0]["text"] if got else None
+        return {"sent": True, "command": a.text, "conversation": view_name(), "slackbot": reply,
+                **({} if reply else {"note": "no Slackbot answer was rendered; check with 'slackctl read'"})}
     time.sleep(1.5)
     nodes = dump()
     msgs = message_nodes(nodes, thread=bool(a.thread))
@@ -855,33 +1535,265 @@ def cmd_schedule(a):
     open_conv(a.conversation)
     nodes, ed = fill_composer(a.text)
     pop = next(n for n in nodes if n["i"] > ed["i"] and n["role"] == "AXPopUpButton" and n.get("text") == "Schedule for later")
-    act("press", f"i:{pop['i']}")
+    act("press", pop)
     nodes = wait_for(lambda ns: any(n["role"] == "AXMenuItem" and (n.get("text") or "").startswith("Custom time") for n in ns), timeout=3)
     if not nodes:
         clear_composer()
         raise SlackError("schedule menu did not open")
-    act("press", "i:%d" % next(n["i"] for n in nodes if n["role"] == "AXMenuItem" and (n.get("text") or "").startswith("Custom time")))
     try:
-        set_schedule_time(label)
+        open_custom_time(nodes)
+        set_schedule_time(when)
     except SlackError:
+        dismiss_overlays()
         clear_composer()
         raise
     time.sleep(0.8)
-    banner = next((n.get("text") for n in dump() if re.match(r"^Your message will be sent", n.get("text") or "")), None)
+    banner = next((n.get("text") for n in dump() if re.search(r"^Your message will be sent|\d+ messages? scheduled to be sent", n.get("text") or "")), None)
     return {"scheduled": bool(banner), "banner": banner, **target}
 
 
+# ---------------- reminders ----------------
+# Two places hold reminders:
+#  - To-dos (left rail): personal reminders and "remind me about this message" items, with due time,
+#    under In progress / Completed. Item ids: '<C>-<ts>_<due epoch>' (message) or 'S…_<due epoch>' (reminder).
+#  - '/remind list': Slackbot's ephemeral list of recurring and channel reminders, each with a Delete button.
+# New reminders are made with Slack's own '/remind' command in your DM with yourself.
+
+TODO_ID = re.compile(r"^(?:(?P<c>[CDG][A-Z0-9]+)-(?P<ts>\d+\.\d+)|(?P<rid>S[A-Za-z0-9]+))_(?P<due>\d+)$")
+
+
+def todos_open():
+    press_rail("later")
+    if not wait_for(lambda ns: any(n["role"] == "AXHeading" and n.get("text") == "To-dos" for n in ns), timeout=6):
+        raise SlackError("To-dos did not open")
+    time.sleep(0.8)
+    return dump()
+
+
+def todo_items(nodes):
+    out, section = [], None
+    for k, n in enumerate(nodes):
+        if n["role"] == "AXList" and n.get("text"):
+            section = n["text"]
+        m = TODO_ID.match(n.get("id") or "")
+        if not (m and n["role"] == "AXGroup" and n.get("text")):
+            continue
+        label = " ".join(n["text"].split())
+        texts = [s.get("text") for s in subtree(nodes, k) if s["role"] == "AXStaticText" and (s.get("text") or "").strip()]
+        due = int(m.group("due"))
+        status = next((t for t in texts if re.match(r"^(Overdue|Due|Completed)\b", t)), None)
+        out.append({"id": n["id"], "section": section, "kind": "message" if m.group("c") else "reminder",
+                    "channel": m.group("c"), "ts": m.group("ts"),
+                    "due": datetime.fromtimestamp(due).strftime("%Y-%m-%d %H:%M") if due else None,
+                    "status": status, "label": label,
+                    "content": " ".join(t.strip() for t in texts if t != status)[:300], "i": n["i"]})
+    return out
+
+
+def slackbot_after(nodes, before):
+    """The newest Slackbot message (often ephemeral) rendered after ts 'before', as (message, nodes index)."""
+    msgs = [m for m in message_nodes(nodes) if float(m["ts"]) > before and (m["sender"] or "").startswith("Slackbot")]
+    if not msgs:
+        return None
+    m = msgs[-1]
+    return m, next(j for j, n in enumerate(nodes) if n["i"] == m["i"])
+
+
+def run_slash(text, want=None, timeout=10):
+    """Send a slash command from your DM with yourself and return Slackbot's reply (message, nodes, index)."""
+    open_conv("@me")
+    scroll_to_latest(channel_msgs, channel_target)
+    before = max([float(m["ts"]) for m in channel_msgs()] or [0])
+    nodes, ed = fill_composer(text)
+    btn = next((n for n in nodes if n["i"] > ed["i"] and n["role"] == "AXButton" and n.get("text") == "Send now"), None)
+    if not btn:
+        clear_composer()
+        raise SlackError("send button not found")
+    act("press", btn)
+    pred = lambda ns: (lambda r: r and (r[0]["text"] or "").strip() and (not want or re.search(want, r[0]["text"])))(slackbot_after(ns, before))
+    nodes = wait_for(pred, timeout=timeout)
+    if not nodes:
+        raise SlackError(f"Slackbot did not answer {text!r}")
+    m, k = slackbot_after(nodes, before)
+    return m, nodes, k
+
+
+def parse_remind_list(nodes, k):
+    """Items of Slackbot's '/remind list' message: section, text, and the index of its Delete button."""
+    items, section, buf = [], None, []
+    for s in subtree(nodes, k):
+        t = s.get("text") or ""
+        if s["role"] == "AXStaticText":
+            if t.strip() == ":" and buf:
+                section = re.sub(r"^\s*\d{1,2}:\d{2}(\s*[AP]M)?\s*", "", " ".join(" ".join(buf).split()))
+                buf = []
+            else:
+                buf.append(t)
+        elif s["role"] == "AXGroup" and "c-mrkdwn__br" in cls(s):
+            buf.append(" ")
+        elif s["role"] == "AXButton" and t in ("Delete", "Mark as complete", "Complete"):
+            if t == "Delete":
+                text = " ".join("".join(buf).split()).lstrip("• ").strip()
+                if text:
+                    items.append({"n": len(items) + 1, "section": section, "text": text, "delete": s["i"]})
+            buf = []
+        elif s["role"] == "AXButton" and t == "Close list":
+            break
+    for it in items:
+        m = re.match(r"^(?:Remind (?P<who>\S+) )?“(?P<what>.*)” (?P<when>.+?)\.?$", it["text"], re.S)
+        if m:
+            it.update({"who": m.group("who") or "me", "what": m.group("what"), "when": m.group("when")})
+    return items
+
+
+def close_remind_list(nodes=None, k=None):
+    try:
+        if nodes is None:
+            nodes = dump()
+            got = slackbot_after(nodes, 0)
+            if not got:
+                return
+            k = got[1]
+        btn = next((s for s in subtree(nodes, k) if s["role"] == "AXButton" and s.get("text") == "Close list"), None)
+        if btn:
+            act("press", btn)
+    except SlackError:
+        pass
+
+
+def press_remind_delete(text):
+    """Press Delete next to the reminder text in the newest '/remind list' message, re-reading the tree right
+    before and checking the button is still at that index."""
+    for _ in range(3):
+        nodes = dump()
+        got = slackbot_after(nodes, 0)
+        if not got:
+            return False
+        it = next((x for x in parse_remind_list(nodes, got[1]) if x["text"] == text), None)
+        if not it:
+            return False
+        try:
+            act("press", f"i:{it['delete']}=Delete")
+            return True
+        except SlackError as e:
+            if "target moved" not in str(e):
+                raise
+            time.sleep(0.5)
+    return False
+
+
+def remind_list():
+    m, nodes, k = run_slash("/remind list", want=r"(?i)remind")
+    items = parse_remind_list(nodes, k)
+    raw = m["text"]
+    return items, raw, nodes, k
+
+
+def cmd_reminders(a):
+    if a.action in ("complete", "clear"):
+        return todo_action(a)
+    if a.action == "delete":
+        return remind_delete(a)
+    out = {}
+    if not a.list_only:
+        nodes = todos_open()
+        items = todo_items(nodes)
+        if not a.completed:
+            items = [x for x in items if x["section"] != "Completed"]
+        for x in items:
+            x.pop("i", None)
+        out["todos"] = items[: a.limit]
+    if not a.todos_only:
+        items, raw, nodes, k = remind_list()
+        close_remind_list(nodes, k)
+        for x in items:
+            x.pop("delete", None)
+        out["recurring"] = items
+        if not items:
+            out["remindList"] = raw
+    return out
+
+
+def todo_action(a):
+    if not a.target:
+        raise SlackError(f"usage: slackctl reminders {a.action} <to-do id> --yes (ids from 'slackctl reminders')")
+    nodes = todos_open()
+    it = next((x for x in todo_items(nodes) if x["id"] == a.target), None)
+    if not it:
+        raise SlackError(f"no to-do {a.target} in To-dos")
+    preview = {k: it[k] for k in ("id", "section", "due", "label")}
+    if not a.yes:
+        return {"dryRun": True, a.action: preview}
+    # Message to-dos say "Complete to-do" / "Clear to-do"; standalone reminders say "Mark complete" / "Clear".
+    menu_pick(it["i"], r"^(Complete to-do|Mark complete)\b" if a.action == "complete" else r"^Clear( to-do)?\b")
+    time.sleep(1.0)
+    now = next((x for x in todo_items(dump()) if x["id"] == a.target), None)
+    if a.action == "complete":
+        done = now is None or now["section"] == "Completed"
+    else:
+        done = now is None
+    return {a.action: preview, "done": done, "now": now and {k: now[k] for k in ("section", "status")}}
+
+
+def remind_delete(a):
+    if not a.target:
+        raise SlackError("usage: slackctl reminders delete <n|text> --yes (n from 'slackctl reminders')")
+    items, raw, nodes, k = remind_list()
+    if a.target.isdigit():
+        pick = [x for x in items if x["n"] == int(a.target)]
+    else:
+        pick = [x for x in items if a.target.lower() in x["text"].lower()]
+    if len(pick) != 1:
+        close_remind_list(nodes, k)
+        raise SlackError(f"{len(pick)} reminders match {a.target!r}; give its number: "
+                         + "; ".join(f"{x['n']}. {x['text'][:60]}" for x in items))
+    it = pick[0]
+    preview = {key: it.get(key) for key in ("n", "section", "text")}
+    if not a.yes:
+        close_remind_list(nodes, k)
+        return {"dryRun": True, "delete": preview}
+    if not press_remind_delete(it["text"]):
+        raise SlackError("could not press that reminder's Delete button (Slack re-rendered the list); try again")
+    time.sleep(2.0)
+    close_remind_list()
+    left, raw2, nodes2, k2 = remind_list()
+    close_remind_list(nodes2, k2)
+    gone = not any(x["text"] == it["text"] for x in left)
+    return {"deleted": preview, "gone": gone}
+
+
+def cmd_remind(a):
+    who = a.who.strip()
+    if who.lower() in ("me", "@me", "self"):
+        who = "me"
+    what = a.what.replace('"', "”")
+    command = f'/remind {who} "{what}" {a.when.strip()}'
+    if not a.yes:
+        return {"dryRun": True, "remind": {"command": command}}
+    m, nodes, k = run_slash(command)
+    reply = m["text"]
+    ok = bool(re.search(r"(?i)I will remind|I’ll remind|I'll remind|will remind|set up a reminder|set a reminder", reply)) \
+        and not re.search(r"(?i)sorry|didn.t|couldn.t|can.t|not sure", reply)
+    return {"created": ok, "command": command, "slackbot": reply}
+
+
 def find_message(a):
+    """The rendered message a.ts (in the channel, or in the thread a.thread), scrolling back to it if needed."""
     if a.thread:
         nodes = open_thread(a.conversation, a.thread)
-        msgs = message_nodes(nodes, thread=True)
+        get, target = pane_msgs, pane_target
     else:
         open_conv(a.conversation)
         nodes = dump()
-        msgs = message_nodes(nodes)
+        get, target = channel_msgs, channel_target
+    msgs = message_nodes(nodes, thread=bool(a.thread))
+    if not any(x["ts"] == a.ts for x in msgs):
+        nodes = scroll_to_ts(get, target, a.ts) or dump()
+        msgs = message_nodes(nodes, thread=bool(a.thread))
     m = next((x for x in msgs if x["ts"] == a.ts), None)
     if not m:
-        raise SlackError(f"message {a.ts} is not rendered")
+        raise SlackError(f"message {a.ts} is not in {a.conversation}" + (f" thread {a.thread}" if a.thread else "")
+                         + " (scrolled back to it and did not find it)")
     return nodes, m
 
 
@@ -895,13 +1807,13 @@ def cmd_edit(a):
     eds = [n for n in nodes if n["role"] == "AXTextArea" and "ql-editor" in cls(n) and norm_text(n.get("text"))[:30] == norm_text(old)[:30]]
     if not eds:
         raise SlackError("edit box did not open")
-    act("set", f"i:{eds[0]['i']}", a.text)
+    act("set", eds[0], a.text)
     time.sleep(0.6)
     nodes = dump()
     save = next((n for n in nodes if n["i"] > eds[0]["i"] and n["role"] == "AXButton" and n.get("text") == "Save"), None)
     if not save:
         raise SlackError("Save button not found")
-    act("press", f"i:{save['i']}")
+    act("press", save)
     time.sleep(1.5)
     msgs = message_nodes(dump(), thread=bool(a.thread))
     now = next((x for x in msgs if x["ts"] == a.ts), None)
@@ -922,7 +1834,7 @@ def close_picker():
         box = picker_box(dump())
         if not box:
             return
-        act("focus", f"i:{box['i']}")
+        act("focus", box)
         ax("key", "53")
         time.sleep(0.5)
     if picker_box(dump()):
@@ -936,8 +1848,8 @@ def pick_emoji(msg_i, emoji):
     if not nodes:
         raise SlackError("emoji picker did not open")
     box = picker_box(nodes)
-    act("focus", f"i:{box['i']}")
-    act("set", f"i:{box['i']}", "")
+    act("focus", box)
+    act("set", box, "")
     ax("type", emoji)
     want = f"emoji-picker-{emoji}"
     has = lambda ns: any(nfc(n.get("id")) == want for n in ns)
@@ -986,11 +1898,11 @@ def cmd_react(a):
         if not hit or not hit["me"]:
             return {"changed": False, "note": f"you have not reacted with :{emoji}: on this message",
                     "reactions": m["reactions"]}
-        act("press", f"i:{hit['i']}")
+        act("press", hit)
     elif hit and hit["me"]:
         return {"changed": False, "note": f"you already reacted with :{emoji}:", "reactions": m["reactions"]}
     elif hit:
-        act("press", f"i:{hit['i']}")  # someone else's pill: clicking it adds yours
+        act("press", hit)  # someone else's pill: clicking it adds yours
     else:
         pick_emoji(m["i"], emoji)
     time.sleep(1.0)
@@ -1020,7 +1932,7 @@ def cmd_forward(a):
     if not nodes:
         raise SlackError("forward dialog did not open")
     cb = next(n for n in nodes if n["role"] == "AXComboBox")
-    act("focus", f"i:{cb['i']}")
+    act("focus", cb)
     # Typed text reaches the box but not Slack's search state, so the list is not filtered. Typing the
     # first word and pressing Down opens Slack's suggestion list (recent conversations); pick from it.
     ax("type", to.split()[0])
@@ -1034,20 +1946,20 @@ def cmd_forward(a):
         shown = [n.get("text") for n in ns if "p-share_dialog_channel_picker__option" in cls(n)]
         cancel = next((n for n in ns if n["role"] == "AXButton" and n.get("text") in ("Cancel", "Close")), None)
         if cancel:
-            act("press", f"i:{cancel['i']}")
+            act("press", cancel)
         close_popovers()
         raise SlackError(f"{a.to} is not in Slack's suggestion list (only recent conversations can be picked): {shown}")
-    act("press", "i:%d" % next(n["i"] for n in nodes if opt_pred(n)))
+    act("press", next(n for n in nodes if opt_pred(n)))
     time.sleep(0.6)
     if a.comment:
         nodes = dump()
         ed = next(n for n in nodes if n["role"] == "AXTextArea" and "ql-editor" in cls(n))
-        act("set", f"i:{ed['i']}", a.comment)
+        act("set", ed, a.comment)
     nodes = dump()
     btn = next((n for n in nodes if n["role"] == "AXButton" and n.get("text") == "Forward"), None)
     if not btn:
         raise SlackError("Forward button not found")
-    act("press", f"i:{btn['i']}")
+    act("press", btn)
     done = wait_for(lambda ns: not any(n.get("text") == "Forward" and n["role"] == "AXButton" for n in ns), timeout=4)
     return {"forwarded": bool(done), "to": a.to}
 
@@ -1081,7 +1993,9 @@ def show(cmd, d):
             print("  (more unread conversations further down the sidebar)")
     elif cmd in ("read", "thread"):
         print(f"# {d['conversation']}" + (f" · thread {d['thread']}" if cmd == "thread" else "")
-              + (f"  (via {d['source']})" if d.get("source") else ""))
+              + (f"  (via {d['source']})" if d.get("source") else "") + (f"  ({len(d['messages'])} messages)"))
+        if d.get("note"):
+            print(f"({d['note']})")
         for m in d["messages"]:
             extra = f"  [{m['replies']} replies]" if m.get("replies") else ""
             print(f"{m['time']}  {m['sender'] or '?'}: {m['text']}{extra}   ts={m['ts']}")
@@ -1101,9 +2015,33 @@ def show(cmd, d):
         print(("done" if d.get("changed") else "not changed") + (f": {d['note']}" if d.get("note") else ""))
         print("reactions: " + (fmt_reactions(d["reactions"]) or "none"))
     elif cmd == "activity" and "items" in d:
-        print(f"{d['header']}" + ("  (unread only)" if d["unreadOnly"] else ""))
+        print(f"{d['header']} · tab {d['tabLabel']}" + ("  (unread only)" if d["unreadOnly"] else ""))
         for it in d["items"]:
-            print(f"- [{it['kind']}] {it['text']}\n    id={it['id']}")
+            dot = "● " if it.get("unread") else ""
+            ref = " ".join(f"{k}={it[k]}" for k in ("channel", "ts", "thread") if it.get(k))
+            print(f"- {dot}[{it['kind']}] {it['text'][:300]}\n    id={it['id']}  {ref}")
+    elif cmd == "activity" and "opened" in d:
+        print(f"opened {d['opened']}: {d['conversation']}")
+        for m in d["messages"]:
+            print(f"{m['time']}  {m['sender'] or '?'}: {m['text']}   ts={m['ts']}")
+    elif cmd == "threads":
+        for t in d["threads"]:
+            dot = "● " if t["unread"] else ""
+            r = t["root"] or {}
+            print(f"{dot}{t['conversation'] or t['channel']} · thread {t['thread']} ({t['channel']})")
+            print(f"    {r.get('time', '')}  {r.get('sender') or '?'}: {(r.get('text') or '')[:200]}")
+            for x in t["replies"]:
+                print(f"      ↳ {x['time']}  {x['sender'] or '?'}: {x['text'][:200]}   ts={x['ts']}")
+        print(f"({d['note']})")
+    elif cmd == "reminders" and ("todos" in d or "recurring" in d):
+        if "todos" in d:
+            print("To-dos" + ("" if d["todos"] else ": none"))
+            for x in d["todos"]:
+                print(f"- [{x['section']}] due {x['due'] or '-'} · {x['label'][:200]}\n    id={x['id']}")
+        if "recurring" in d:
+            print("/remind list" + ("" if d["recurring"] else ": " + (d.get("remindList") or "none")[:300]))
+            for x in d["recurring"]:
+                print(f"{x['n']}. [{x['section']}] {x['text']}")
     elif cmd == "scheduled" and "scheduled" in d:
         if not d["scheduled"]:
             print("no scheduled messages")
@@ -1124,23 +2062,41 @@ def main():
     add("status", help="current Slack view and new-item count")
     p = add("channels", help="sidebar conversations"); p.add_argument("--unread", action="store_true")
     add("unread", help="conversations with unread messages")
-    p = add("read", help="recent messages of a channel or DM"); p.add_argument("conversation"); p.add_argument("-n", "--limit", type=int, default=20)
+    p = add("read", help="messages of a channel or DM; scrolls back for older ones")
+    p.add_argument("conversation", help="name, #channel, @person, @me, id, or a message link")
+    p.add_argument("-n", "--limit", type=int, default=None, help="newest N messages (default 20; no limit with --since)")
+    p.add_argument("--since", help="from this date/time: YYYY-MM-DD, MM/DD, 'MM/DD HH:MM', today, yesterday, 3d, 12h, 2w, or a ts")
+    p.add_argument("--until", help="up to this date/time (same forms as --since)")
+    p.add_argument("--max-scroll", type=int, default=60, help="scroll steps before giving up (about 10 messages each)")
     p.add_argument("--who", action="store_true", help="also show who reacted (Slack web client in ego-browser)")
-    p = add("thread", help="messages of a thread"); p.add_argument("conversation"); p.add_argument("ts")
+    p = add("thread", help="every message of a thread"); p.add_argument("conversation", help="channel/DM, or a message link (then no ts)")
+    p.add_argument("ts", nargs="?", help="the parent message ts")
     p.add_argument("--who", action="store_true", help="also show who reacted (Slack web client in ego-browser)")
     p.add_argument("--no-web", action="store_true", help="do not fall back to the Slack web client in ego-browser")
     p = add("reactions", help="who reacted to one message, per emoji (Slack web client in ego-browser)")
     p.add_argument("conversation"); p.add_argument("ts"); p.add_argument("--thread", help="parent ts when the message is a thread reply")
-    p = add("activity", help="notifications; 'activity mark <id> read|unread'")
-    p.add_argument("action", nargs="?", choices=["list", "mark"]); p.add_argument("item", nargs="?"); p.add_argument("state", nargs="?")
+    p = add("activity", help="notifications; 'activity open <id>', 'activity mark <id> read|unread'")
+    p.add_argument("action", nargs="?", choices=["list", "open", "mark"]); p.add_argument("item", nargs="?"); p.add_argument("state", nargs="?")
     p.add_argument("--unread", action="store_true"); p.add_argument("--tab", choices=["all", "dms", "mentions", "threads"], default="all")
     p.add_argument("-n", "--limit", type=int, default=30)
+    p = add("threads", help="threads you are in (Home → Threads), with the latest replies and unread marks")
+    p.add_argument("-n", "--limit", type=int, default=15); p.add_argument("--unread", action="store_true")
+    p.add_argument("--max-scroll", type=int, default=20)
+    p = add("reminders", help="reminders: To-dos items and '/remind list'; 'reminders complete|clear <id>', 'reminders delete <n>'")
+    p.add_argument("action", nargs="?", choices=["list", "complete", "clear", "delete"]); p.add_argument("target", nargs="?")
+    p.add_argument("--completed", action="store_true", help="also list completed To-dos")
+    p.add_argument("--todos-only", action="store_true", help="skip '/remind list'"); p.add_argument("--list-only", action="store_true", help="only '/remind list'")
+    p.add_argument("-n", "--limit", type=int, default=50); p.add_argument("--yes", action="store_true")
+    p = add("remind", help="create a reminder with Slack's /remind (sent from your DM with yourself)")
+    p.add_argument("who", help="me, @person or #channel"); p.add_argument("what", help="reminder text")
+    p.add_argument("when", help="Slack's /remind time words: 'at 3pm', 'tomorrow at 9am', 'in 20 minutes', 'every weekday at 9:30am', 'on Dec 24'")
+    p.add_argument("--yes", action="store_true")
     p = add("scheduled", help="scheduled messages; 'scheduled reschedule <n|id> <time>' / 'scheduled delete <n|id>'")
     p.add_argument("action", nargs="?", choices=["list", "reschedule", "delete"]); p.add_argument("target", nargs="?"); p.add_argument("time", nargs="?")
     p.add_argument("--yes", action="store_true")
     p = add("send", help="send a message (or a thread reply with --thread ts)")
     p.add_argument("conversation"); p.add_argument("text"); p.add_argument("--thread"); p.add_argument("--yes", action="store_true")
-    p = add("schedule", help="schedule a message for an exact time today")
+    p = add("schedule", help="schedule a message for an exact minute, today or up to 120 days ahead")
     p.add_argument("conversation"); p.add_argument("time"); p.add_argument("text"); p.add_argument("--yes", action="store_true")
     p = add("edit", help="edit one of your messages")
     p.add_argument("conversation"); p.add_argument("ts"); p.add_argument("text"); p.add_argument("--thread"); p.add_argument("--yes", action="store_true")
@@ -1155,9 +2111,12 @@ def main():
     a = ap.parse_args()
     fn = globals()["cmd_" + a.cmd]
     try:
+        lock = acquire_lock()  # noqa: F841 - held until exit
         data = fn(a)
     except SlackError as e:
         sys.exit(f"slackctl: {e}")
+    except ValueError as e:
+        sys.exit(f"slackctl: bad value: {e}")
     except subprocess.TimeoutExpired:
         sys.exit("slackctl: Slack did not answer in time")
     if a.json:
