@@ -9,7 +9,7 @@
 //   slack_ax attrs <target>             JSON of the element's AX attributes (for finding selectors)
 //   slack_ax type <text>                unicode key events to Slack's pid (goes to Slack's focused element)
 //   slack_ax key <keycode>              e.g. 36 = Return
-// target: "#<dom id>" | "i:<index from dump>" | "=<exact text>"
+// target: "#<dom id>" | "~<dom id suffix>" | "i:<index from dump>" | "i:<index>=<expected text>" | "=<exact text>"
 import Cocoa
 import ApplicationServices
 
@@ -84,6 +84,15 @@ if mode == "dump" { FileHandle.standardOutput.write(try! JSONEncoder().encode(no
 let t = args.count > 1 ? args[1] : ""
 var idx: Int? = nil
 if t.hasPrefix("#") { idx = nodes.firstIndex { $0.id == String(t.dropFirst()) } }
+else if t.hasPrefix("~") { idx = nodes.firstIndex { ($0.id ?? "").hasSuffix(String(t.dropFirst())) } }
+else if t.hasPrefix("i:"), let eq = t.firstIndex(of: "=") {
+    // index plus the text it must still have: refuses to act when the tree moved under the index
+    let n = Int(t[t.index(t.startIndex, offsetBy: 2)..<eq]) ?? -1
+    let want = String(t[t.index(after: eq)...])
+    guard n >= 0, n < nodes.count else { fail("target not found: \(t)", 2) }
+    if (nodes[n].text ?? "") != want { fail("target moved: index \(n) is no longer '\(want)'", 4) }
+    idx = n
+}
 else if t.hasPrefix("i:") { idx = Int(t.dropFirst(2)) }
 else if t.hasPrefix("=") { idx = nodes.firstIndex { $0.text == String(t.dropFirst()) } }
 guard let k = idx, k < els.count else { fail("target not found: \(t)", 2) }
