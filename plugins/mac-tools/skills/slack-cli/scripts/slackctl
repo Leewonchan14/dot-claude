@@ -17,6 +17,9 @@ Examples
   slackctl thread general 1700000000.123456
   slackctl thread 'https://x.slack.com/archives/C0123/p1700000000123456'
   slackctl threads --unread
+  slackctl search 2FA --in kr-dev                     # Slack search in one channel
+  slackctl search docs --in '@Matthew Kang' --since 11/01   # in a DM, by date
+  slackctl search --in general --from @me --recent
   slackctl reminders                # To-dos + /remind list
   slackctl remind me "text" "tomorrow at 9am" --yes
   slackctl activity                 # newest notifications
@@ -138,7 +141,9 @@ def relocate(node):
     if not node.get("role"):
         return None
     field = node["role"] in ("AXTextArea", "AXTextField", "AXComboBox")
-    cands = [n for n in dump() if n["role"] == node.get("role") and cls(n) == cls(node) and n.get("id") == node.get("id")
+    same_cls = (lambda n: set(cls(n).split()) - {"ql-blank"} == set(cls(node).split()) - {"ql-blank"}) if field \
+        else (lambda n: cls(n) == cls(node))
+    cands = [n for n in dump() if n["role"] == node.get("role") and same_cls(n) and n.get("id") == node.get("id")
              and (field or n.get("text") == node.get("text"))]
     return cands[0] if len(cands) == 1 else None
 
@@ -213,7 +218,8 @@ def kst(ts):
 # ---------------- navigation ----------------
 
 def has_overlay(nodes):
-    return any("ReactModal__Overlay--after-open" in cls(n) or n["role"] == "AXMenu" for n in nodes)
+    return any("ReactModal__Overlay--after-open" in cls(n) or "ReactModal__Content--after-open" in cls(n)
+               or n["role"] == "AXMenu" for n in nodes)
 
 
 def dismiss_overlays():
@@ -1552,6 +1558,271 @@ def cmd_schedule(a):
     return {"scheduled": bool(banner), "banner": banner, **target}
 
 
+# ---------------- search ----------------
+# Slack's own search: the top bar's search box (a Quill editor, AXComboBox) takes the words and modifiers
+# (after:/before: dates). Pressing the "Search for: …" suggestion opens the results page. The conversation
+# and the sender are set with the results page's In / From filter pickers: typing a name there filters the
+# list (in:@First Last in the query is not understood when the name has a space). Each result's timestamp
+# link carries the message URL (AXURL), which gives channel, ts and thread.
+
+SEARCH_RESULT = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-")
+
+
+def search_box(nodes):
+    return next((n for n in nodes if n["role"] == "AXComboBox" and "ql-editor" in cls(n)), None)
+
+
+def search_page(nodes):
+    return any(n.get("id") == "filter-in" for n in nodes)
+
+
+def search_count(nodes):
+    for n in nodes:
+        m = re.match(r"^([\d,]+) results?$", n.get("text") or "")
+        if m:
+            return int(m.group(1).replace(",", ""))
+    if any(re.match(r"(?i)^(no results|nothing turned up)", n.get("text") or "") for n in nodes):
+        return 0
+    return None
+
+
+def search_submit(query):
+    """Type query into Slack's search box and open its results page."""
+    nodes = dump()
+    if not search_box(nodes) and has_overlay(nodes):
+        dismiss_overlays()  # a filter picker or menu left open
+        nodes = dump()
+    if not search_box(nodes):
+        btn = next((n for n in nodes if n["role"] == "AXButton" and "p-top_nav__search" in cls(n).split()), None)
+        if not btn:
+            dismiss_overlays()
+            nodes = dump()
+            btn = next((n for n in nodes if n["role"] == "AXButton" and "p-top_nav__search" in cls(n).split()), None)
+        if not btn:
+            raise SlackError("Slack's search button not found")
+        act("press", btn)
+        nodes = wait_for(lambda ns: search_box(ns) is not None, timeout=5)
+        if not nodes:
+            raise SlackError("search box did not open")
+    box = search_box(nodes)
+    act("focus", box)
+    act("set", box, query)
+    time.sleep(1.0)
+    nodes = dump()
+    go = next((n for n in nodes if "c-search_autocomplete__suggestion_item--query" in cls(n)), None)
+    if go:
+        act("press", go)
+    else:
+        ax("key", "36")
+    nodes = wait_for(lambda ns: search_box(ns) is None and search_page(ns), timeout=10)
+    if not nodes:
+        raise SlackError("Slack's search results did not open")
+    return settle_search()
+
+
+def settle_search(timeout=6.0):
+    """Wait until the results page stops changing (count and first results)."""
+    end = time.time() + timeout
+    last = None
+    while True:
+        nodes = dump()
+        key = (search_count(nodes), tuple(n["id"] for n in nodes if SEARCH_RESULT.match(n.get("id") or ""))[:5])
+        if key == last and key[0] is not None:
+            return nodes
+        if time.time() > end:
+            return nodes
+        last = key
+        time.sleep(0.7)
+
+
+def own_name():
+    go_home()
+    me = next((r for r in sidebar_rows(dump()) if r["you"]), None)
+    if not me:
+        raise SlackError("could not find your own DM in the sidebar")
+    return me["name"]
+
+
+def filter_name(name):
+    want = name.strip()
+    if want.lower() in ("@me", "me", "self"):
+        want = own_name()
+    return want.lstrip("#@").strip()
+
+
+def search_filter(fid, want):
+    """Set the results page's In (fid='filter-in') or From ('filter-from') filter to one conversation/person."""
+    name = want
+    nodes = dump()
+    btn = next((n for n in nodes if n.get("id") == fid), None)
+    if not btn:
+        raise SlackError(f"search filter {fid} not found")
+    act("press", btn)
+    picker = lambda ns: next((n for n in ns if n["role"] == "AXComboBox" and "c-select_input" in cls(n)), None)
+    nodes = wait_for(lambda ns: picker(ns) is not None, timeout=4)
+    if not nodes:
+        raise SlackError(f"the {fid.split('-')[1].title()} filter did not open")
+    clear = next((n for n in nodes if (n.get("id") or "").startswith(fid.replace("filter-", "search-filters-") + "-filter_option")
+                  and norm_text(n.get("text") or "") == "Clear all"), None)
+    if clear:  # the picker is multi-select and keeps earlier picks
+        act("press", clear)
+        time.sleep(0.8)
+        nodes = dump()
+    box = picker(nodes)
+    act("focus", box)
+    time.sleep(0.4)  # the first keys are lost when typed right after focusing
+    placeholder = box.get("text") or ""
+    for attempt in range(3):
+        # The picker keeps what was typed last time, and the first keys after focusing can get lost:
+        # delete what is there key by key, type, and read the box back.
+        cur = norm_text(picker(dump()).get("text") or "")
+        if cur and cur != placeholder:
+            for _ in range(len(cur) + 2):
+                ax("key", "51")
+            time.sleep(0.3)
+        ax("type", want)
+        time.sleep(0.6)
+        typed = norm_text(picker(dump()).get("text") or "")
+        debug("picker text", repr(typed))
+        if typed == want:
+            break
+        placeholder = None
+
+    def options(ns):
+        out = []
+        for k, n in enumerate(ns):
+            if "_option_" in (n.get("id") or "") and n["role"] == "AXStaticText" and "c-select_options_list__option" in cls(n):
+                shown = [s.get("text") for s in subtree(ns, k) if s.get("text")]
+                out.append((n, (shown[0] if shown else n.get("text") or "").strip()))
+        return out
+
+    def pick(ns):
+        opts = options(ns)
+        low = want.lower()
+        exact = [o for o in opts if o[1].lower() == low]
+        if exact:
+            return exact[0]
+        starts = [o for o in opts if o[1].lower().startswith(low)]
+        return starts[0] if len(starts) == 1 else None
+
+    nodes = wait_for(lambda ns: pick(ns) is not None, timeout=5)
+    if not nodes:
+        shown = [o[1] for o in options(dump())]
+        dismiss_overlays()
+        raise SlackError(f"no single match for {name!r} in Slack's {fid.split('-')[1].title()} filter; it offers {shown[:10]}")
+    node, label = pick(nodes)
+    act("press", node)
+    time.sleep(0.8)
+    if picker(dump()) is not None:
+        ax("key", "53")  # Escape closes the picker and applies the pick
+    got = wait_for(lambda ns: picker(ns) is None and label.lower() in norm_text(next((n.get("text") for n in ns if n.get("id") == fid), "")).lower(), timeout=6)
+    if not got:
+        raise SlackError(f"Slack did not apply the filter {label!r}")
+    return label
+
+
+def search_sort_recent():
+    nodes = dump()
+    pop = next((n for n in nodes if n.get("id") == "search-filter-sort-filter"), None)
+    if not pop:
+        return False
+    if re.search(r"(?i)recent|newest", pop.get("text") or ""):
+        return True
+    act("press", pop)
+    newest = lambda ns: next((n for n in ns if re.match(r"(?i)^(newest|most recent)", n.get("text") or "")
+                              and n["role"] in ("AXMenuItem", "AXStaticText", "AXOption") and n.get("acts")), None)
+    nodes = wait_for(lambda ns: newest(ns) is not None, timeout=3)
+    if not nodes:
+        dismiss_overlays()
+        return False
+    act("press", newest(nodes))
+    return bool(wait_for(lambda ns: any(n.get("id") == "search-filter-sort-filter" and re.search(r"(?i)recent|newest", n.get("text") or "")
+                                        for n in ns), timeout=4))
+
+
+def search_results(nodes):
+    out = []
+    for k, n in enumerate(nodes):
+        if not (n["role"] == "AXGroup" and SEARCH_RESULT.match(n.get("id") or "") and n.get("text")):
+            continue
+        sub = subtree(nodes, k)
+        link = next((s for s in sub if "c-timestamp" in cls(s) and s.get("url")), None)
+        ref = parse_link(link["url"]) if link else None
+        sb = next((j for j, s in enumerate(sub) if "c-message__sender_button" in cls(s)), None)
+        conv = None
+        if sb is not None:
+            conv = next((s.get("text") for s in sub[sb + 1:] if s["role"] == "AXStaticText" and (s.get("text") or "").strip()
+                         and not re.match(r"^(Thread in|Direct Message with)\s*$", norm_text(s["text"]))), None)
+        sender, body, meta = parse_desc(n["text"])
+        body = re.sub(r"\s+(Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday|Today|Yesterday|[A-Z][a-z]+ \d+(st|nd|rd|th)?),?$", "", body)
+        item = {"key": n["id"], "conversation": conv, "sender": (sub[sb].get("text") if sb is not None else sender),
+                "text": body}
+        if ref:
+            item.update({"channel": ref[0], "ts": ref[1], "time": kst(ref[1]), "link": link["url"]})
+            if ref[2]:
+                item["thread"] = ref[2]
+        out.append(item)
+    return out
+
+
+def cmd_search(a):
+    words = (a.query or "").strip()
+    parts = [words] if words else []
+    if a.since:
+        parts.append("after:" + (parse_when_arg(a.since) - timedelta(days=1)).strftime("%Y-%m-%d"))
+    if a.until:
+        parts.append("before:" + (parse_when_arg(a.until) + timedelta(days=1)).strftime("%Y-%m-%d"))
+    query = " ".join(parts)
+    if not query and not (a.within or a.sender):
+        raise SlackError("give words to search for, or --in / --from")
+    shown_query = query
+    within = filter_name(a.within) if a.within else None  # before searching: @me looks at the sidebar
+    sender = filter_name(a.sender) if a.sender else None
+    if not query:
+        query = "after:2000-01-01"  # Slack needs some query; a date modifier matches everything
+    nodes = search_submit(query)
+    applied = {}
+    leftover = [n for n in nodes if n.get("id") in ("filter-in", "filter-from")
+                and norm_text(n.get("text") or "") not in ("In", "From")]
+    if leftover:  # filters from an earlier search stay on; start clean
+        reset = next((n for n in nodes if "p-search_filter__reset_button" in cls(n)), None)
+        if reset:
+            act("press", reset)
+            settle_search()
+    if a.within:
+        applied["in"] = search_filter("filter-in", within)
+    if a.sender:
+        applied["from"] = search_filter("filter-from", sender)
+    if a.threads:
+        cb = next((n for n in dump() if n.get("id") == "filter-is-thread"), None)
+        if cb and not cb.get("val"):
+            act("press", cb)
+            applied["threadsOnly"] = True
+    if a.recent:
+        applied["sort"] = "most recent" if search_sort_recent() else "relevant (could not change)"
+    nodes = settle_search()
+    total = search_count(nodes)
+    seen = {}
+    for step in range(a.max_scroll):
+        for r in search_results(nodes):
+            seen.setdefault(r.get("link") or r["key"], r)
+        if len(seen) >= a.limit or (total is not None and len(seen) >= total):
+            break
+        ids = [n["id"] for n in nodes if SEARCH_RESULT.match(n.get("id") or "") and n.get("text")]
+        if not ids:
+            break
+        before = len(seen)
+        ax("show", f"#{ids[-1]}")
+        time.sleep(1.0)
+        nodes = dump()
+        if step and len(seen) == before and all((r.get("link") or r["key"]) in seen for r in search_results(nodes)):
+            break
+    results = list(seen.values())[: a.limit]
+    for r in results:
+        r.pop("key", None)
+    return {"query": shown_query, "filters": applied, "total": total, "results": results}
+
+
 # ---------------- reminders ----------------
 # Two places hold reminders:
 #  - To-dos (left rail): personal reminders and "remind me about this message" items, with due time,
@@ -2024,6 +2295,13 @@ def show(cmd, d):
         print(f"opened {d['opened']}: {d['conversation']}")
         for m in d["messages"]:
             print(f"{m['time']}  {m['sender'] or '?'}: {m['text']}   ts={m['ts']}")
+    elif cmd == "search":
+        f = ", ".join(f"{k}={v}" for k, v in d["filters"].items())
+        print(f"search {d['query']!r}" + (f" ({f})" if f else "") + f" · {d['total'] if d['total'] is not None else '?'} results, showing {len(d['results'])}")
+        for r in d["results"]:
+            where = r.get("conversation") or r.get("channel") or "?"
+            thread = f" thread={r['thread']}" if r.get("thread") else ""
+            print(f"{r.get('time', '?')}  [{where}] {r.get('sender') or '?'}: {r['text'][:300]}\n    channel={r.get('channel')} ts={r.get('ts')}{thread}")
     elif cmd == "threads":
         for t in d["threads"]:
             dot = "● " if t["unread"] else ""
@@ -2079,6 +2357,15 @@ def main():
     p.add_argument("action", nargs="?", choices=["list", "open", "mark"]); p.add_argument("item", nargs="?"); p.add_argument("state", nargs="?")
     p.add_argument("--unread", action="store_true"); p.add_argument("--tab", choices=["all", "dms", "mentions", "threads"], default="all")
     p.add_argument("-n", "--limit", type=int, default=30)
+    p = add("search", help="search messages with Slack's search, optionally in one channel or DM (--in) or from one person (--from)")
+    p.add_argument("query", nargs="?", default="", help="words; Slack search syntax works too (\"exact phrase\", -exclude, has:link)")
+    p.add_argument("--in", dest="within", help="channel or DM: name, #channel, @person, @me")
+    p.add_argument("--from", dest="sender", help="person who wrote it: name or @me")
+    p.add_argument("--since", help="on or after this date (YYYY-MM-DD, MM/DD, 3d, yesterday, …)")
+    p.add_argument("--until", help="on or before this date")
+    p.add_argument("--threads", action="store_true", help="only messages in threads")
+    p.add_argument("--recent", action="store_true", help="sort by most recent instead of relevance")
+    p.add_argument("-n", "--limit", type=int, default=20); p.add_argument("--max-scroll", type=int, default=15)
     p = add("threads", help="threads you are in (Home → Threads), with the latest replies and unread marks")
     p.add_argument("-n", "--limit", type=int, default=15); p.add_argument("--unread", action="store_true")
     p.add_argument("--max-scroll", type=int, default=20)
