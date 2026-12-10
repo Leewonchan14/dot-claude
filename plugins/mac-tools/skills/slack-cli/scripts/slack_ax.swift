@@ -60,7 +60,7 @@ if mode == "windows" {
 }
 guard let win = wins.first(where: { (str($0, kAXTitleAttribute) ?? "").hasSuffix("Slack") }) ?? wins.first else { fail("no Slack window is open", 11) }
 
-struct Node: Encodable { let i: Int; let depth: Int; let role: String; let text: String?; let cls: String?; let id: String?; let acts: [String]?; let val: Int? }
+struct Node: Encodable { let i: Int; let depth: Int; let role: String; let text: String?; let cls: String?; let id: String?; let acts: [String]?; let val: Int?; let url: String? }
 var els: [AXUIElement] = []
 var nodes: [Node] = []
 func walk(_ el: AXUIElement, _ depth: Int) {
@@ -73,7 +73,8 @@ func walk(_ el: AXUIElement, _ depth: Int) {
     var names: CFArray?
     AXUIElementCopyActionNames(el, &names)
     let acts = ((names as? [String]) ?? []).filter { $0 != "AXShowMenu" && $0 != "AXScrollToVisible" }
-    nodes.append(Node(i: els.count, depth: depth, role: role, text: text, cls: cls, id: id, acts: acts.isEmpty ? nil : acts, val: val))
+    let url = role == "AXLink" ? (attr(el, kAXURLAttribute) as? URL)?.absoluteString : nil
+    nodes.append(Node(i: els.count, depth: depth, role: role, text: text, cls: cls, id: id, acts: acts.isEmpty ? nil : acts, val: val, url: url))
     els.append(el)
     for c in children(el) { walk(c, depth + 1) }
 }
