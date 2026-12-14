@@ -7,7 +7,7 @@ Notion must run with a local debugging port: "notionctl launch --yes" restarts i
 (127.0.0.1:9333). "notionctl launch --normal --yes" restarts it without the port.
 
 Pages are addressed by a Notion URL, a page id (32 hex, dashes optional) or the title of an open tab.
-Reads (blocks, read, image list|read, db list|rows, search) go through Notion's own web API from inside
+Reads (blocks, read, image list|read, file list|download, db list|rows, search) go through Notion's own web API from inside
 any loaded tab, so a page given by URL/id needs no tab of its own. Writes and UI commands need the page
 open in the tab Notion shows.
 
@@ -36,6 +36,8 @@ Examples
   notionctl image read ctl 1 -o /tmp/img.png       # the original file; --capture for a screen capture
   notionctl image add ctl ./pic.png --after "Block C" --yes
   notionctl file add ctl ./doc.pdf --after "Block C" --yes
+  notionctl file list ctl                           # attached files, videos, PDFs, images with numbers
+  notionctl file download ctl 2 3 -o ~/Desktop/     # originals, by number or block; --all for every file
   notionctl delete ctl doc.pdf --yes
   notionctl db list ctl
   notionctl db rows ctl --view "By Status" --limit 50
@@ -1210,9 +1212,97 @@ async function cmdDb(a) {
   } finally { await p.close(); }
 }
 
+// Blocks that hold a file Notion can hand back: uploads (attachment:) and Notion-hosted URLs.
+const DL_TYPES = ['file', 'pdf', 'video', 'audio', 'image'];
+const isHosted = (src) => /^attachment:/.test(src || '') || /amazonaws\.com|notion-static\.com|file\.notion\.(so|com)/.test(src || '');
+const fileName = (b) => {
+  const t = b.type === 'image' ? '' : String(b.text || '').replace(/\s{2}\S+\s?(B|KiB|MiB|GiB|KB|MB|GB)$/, '').trim();
+  const n = (t && !/^https?:/.test(t) ? t : srcName(b.src)) || b.type + '-' + b.id.slice(-8);
+  return n.replace(/[/\\:\0]/g, '_');
+};
+const fileSize = (b) => { const m = String(b.text || '').match(/\s{2}(\S+\s?(B|KiB|MiB|GiB|KB|MB|GB))$/); return m ? m[1] : ''; };
+
+// A free path: name, then "name (1).ext", ... so nothing on disk is overwritten.
+function freePath(dir, name) {
+  const ext = path.extname(name); const stem = name.slice(0, name.length - ext.length);
+  let f = path.join(dir, name);
+  for (let i = 1; fs.existsSync(f); i++) f = path.join(dir, stem + ' (' + i + ')' + ext);
+  return f;
+}
+
+// Save the file of a block. Hosted files: a signed URL streamed to disk with the app's cookies for it
+// (large videos never pass through the page); the tab's own fetch is the fallback. Others: a plain GET.
+async function downloadFile(p, b, dest) {
+  const src = b.src || '';
+  let url = src;
+  if (isHosted(src)) {
+    const blk = p.rec && p.rec.block[b.id];
+    const j = await p.api('getSignedFileUrls', { urls: [{ url: src, permissionRecord: { table: 'block', id: b.id, spaceId: blk && blk.space_id } }] });
+    url = (j.signedUrls || [])[0] || src;
+  }
+  if (!/^https?:/.test(url)) throw new CtlError('block ' + b.id.slice(-8) + ' has no downloadable source (' + (src || 'none') + ')');
+  const tmp = dest + '.part';
+  let why = '';
+  try {
+    const ck = await p.send('Network.getCookies', { urls: [url] }).catch(() => ({ cookies: [] }));
+    const headers = ck.cookies && ck.cookies.length ? { cookie: ck.cookies.map((c) => c.name + '=' + c.value).join('; ') } : {};
+    const res = await fetch(url, { headers, signal: AbortSignal.timeout(30 * 60000) });
+    if (!res.ok || !res.body) throw new Error('download answered ' + res.status);
+    const fh = fs.openSync(tmp, 'w');
+    let n = 0;
+    try { for await (const chunk of res.body) { fs.writeSync(fh, chunk); n += chunk.length; } } finally { fs.closeSync(fh); }
+    fs.renameSync(tmp, dest);
+    return { file: dest, bytes: n, mime: (res.headers.get('content-type') || '').split(';')[0] };
+  } catch (e) { why = e.message; try { fs.unlinkSync(tmp); } catch {} }
+  dbg('direct download failed (' + why + '); fetching in the tab');
+  const r = await p.eval(JS_FETCH_FILE, url).catch((e) => ({ error: e.message }));
+  if (!r || r.error) throw new CtlError('could not download ' + fileName(b) + ': ' + why + '; in the tab: ' + ((r && r.error) || 'failed'));
+  const data = Buffer.from(r.b64, 'base64');
+  fs.writeFileSync(dest, data);
+  return { file: dest, bytes: data.length, mime: r.type };
+}
+
+const fmtBytes = (n) => n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(1) + ' KiB' : n < 1073741824 ? (n / 1048576).toFixed(1) + ' MiB' : (n / 1073741824).toFixed(2) + ' GiB';
+
 async function cmdFile(a) {
-  const [, sub, page, file] = a._;
-  if (sub !== 'add' || !file) throw new CtlError('usage: notionctl file add <page> <file> [--after <block>] --yes');
+  const [, sub, page] = a._;
+  if (sub === 'list' || sub === 'download') {
+    const p = await Page.open(page, { remote: true });
+    try {
+      const r = await pageBlocks(p, true);
+      const files = r.blocks.filter((b) => DL_TYPES.includes(b.type) && b.src);
+      if (sub === 'list') {
+        return out(a, files.map((b, i) => ({ n: i + 1, id: b.id, type: b.type, name: fileName(b), size: fileSize(b) || null, hosted: isHosted(b.src), src: b.src })),
+          files.length ? files.map((b, i) => String(i + 1).padStart(2) + '. ' + b.id.slice(-8) + '  ' + b.type.padEnd(5) + '  ' + fileName(b) + (fileSize(b) ? '  ' + fileSize(b) : '') + (isHosted(b.src) ? '' : '  (external)')).join('\n') : 'no files');
+      }
+      const refs = a._.slice(3);
+      if (!refs.length && !a.all) throw new CtlError('usage: notionctl file download <page> <n|block>... | --all [-o <file|dir>]  (numbers from "notionctl file list")');
+      const pick = a.all ? files : refs.map((ref) => {
+        const b = /^\d+$/.test(ref) ? files[Number(ref) - 1] : resolveBlock(files, ref);
+        if (!b) throw new CtlError('no file ' + ref + ' (page has ' + files.length + '; see notionctl file list)');
+        return b;
+      });
+      if (!pick.length) throw new CtlError('no files on "' + r.title + '"');
+      // -o: a directory (existing, or ending in /, or several files) or, for one file, the file path
+      let dir = path.join(os.homedir(), 'Downloads');
+      let target = null;
+      if (a.out) {
+        const o = a.out.replace(/^~(?=\/|$)/, os.homedir());
+        if (pick.length > 1 || /\/$/.test(o) || (fs.existsSync(o) && fs.statSync(o).isDirectory())) dir = o; else target = path.resolve(o);
+      }
+      fs.mkdirSync(target ? path.dirname(target) : dir, { recursive: true });
+      const done = [];
+      for (const b of pick) {
+        const dest = target || freePath(dir, fileName(b));
+        if (!a.json) process.stderr.write('downloading ' + fileName(b) + (fileSize(b) ? ' (' + fileSize(b) + ')' : '') + ' ...\n');
+        const got = await downloadFile(p, b, dest);
+        done.push({ id: b.id, type: b.type, name: fileName(b), ...got });
+      }
+      return out(a, done, done.map((x) => x.file + '  (' + [x.mime, fmtBytes(x.bytes)].filter(Boolean).join(', ') + ')').join('\n'));
+    } finally { await p.close(); }
+  }
+  const file = a._[3];
+  if (sub !== 'add' || !file) throw new CtlError('usage: notionctl file list|download|add <page> ...\n  file list <page>\n  file download <page> <n|block>... | --all [-o <file|dir>]\n  file add <page> <file> [--after <block>] --yes');
   if (!fs.existsSync(file)) throw new CtlError('no such file: ' + file);
   const ext = path.extname(file).slice(1).toLowerCase();
   const mime = MIME[ext] || 'application/octet-stream';
