@@ -1,8 +1,8 @@
 ---
 name: notion-cli
-description: Use when reading or acting on the Notion desktop app from the command line with `notionctl` — list and switch workspaces (several accounts), open a page by URL or follow a sub-page link, search pages (Notion's quick find, or the local cache offline), list or read a page's blocks (whole page incl. tables, also pages not open in a tab), read images (original files), move blocks up/down, edit a block's text, append text blocks, upload an image or any file (PDF, docx, …) as a block, delete a block, and work database views (list views, switch view, read every row with its properties, sort, search). Also for Notion pages the Notion MCP cannot reach (another workspace, guest pages). Drives the running Notion app through the Chrome DevTools Protocol without bringing it to the front, no Notion API or MCP. Triggers: "노션", "Notion 페이지", "노션 검색", "노션 워크스페이스", "워크스페이스 전환", "노션에 올려", "노션 파일 업로드", "노션 PDF", "노션 블럭 이동", "노션 블럭 삭제", "노션 DB 뷰", "노션 정렬", "노션 사진", "notionctl".
+description: Use when reading or acting on the Notion desktop app from the command line with `notionctl` — list and switch workspaces (several accounts), open a page by URL or follow a sub-page link, search pages (Notion's quick find, or the local cache offline), list or read a page's blocks (whole page incl. tables, also pages not open in a tab), read images (original files), list and download attached files (PDF, video, zip, …), move blocks up/down, edit a block's text, append text blocks, upload an image or any file (PDF, docx, …) as a block, delete a block, and work database views (list views, switch view, read every row with its properties, sort, search). Also for Notion pages the Notion MCP cannot reach (another workspace, guest pages). Drives the running Notion app through the Chrome DevTools Protocol without bringing it to the front, no Notion API or MCP. Triggers: "노션", "Notion 페이지", "노션 검색", "노션 워크스페이스", "워크스페이스 전환", "노션에 올려", "노션 파일 업로드", "노션 PDF", "노션 다운로드", "노션 파일 받기", "노션 영상 다운로드", "노션 블럭 이동", "노션 블럭 삭제", "노션 DB 뷰", "노션 정렬", "노션 사진", "notionctl".
 metadata:
-  version: "0.4.0"
+  version: "0.5.0"
   date: "2026-11-25"
 ---
 
@@ -16,6 +16,7 @@ mouse and the system clipboard are not touched.** It does not use the public Not
 - Command: `notionctl` (`~/.local/bin/notionctl` → `scripts/notionctl` in this skill, Node 24, no dependencies)
 - Port: `127.0.0.1:9333` (override with `NOTIONCTL_PORT`)
 - Image output: `~/Library/Caches/notionctl/` unless `-o` is given
+- File downloads (`file download`): `~/Downloads/` with the file's own name (`name (1).ext` if taken) unless `-o` is given
 
 ## Preconditions
 
@@ -23,7 +24,7 @@ mouse and the system clipboard are not touched.** It does not use the public Not
    port", ask the user before running `notionctl launch --yes`: it quits Notion and starts it again
    (tabs are restored). `notionctl launch --normal --yes` goes back to a normal start.
    While the port is open, any local program can control the logged-in Notion; mention that once.
-2. **Reads** (`blocks`, `read`, `image list|read`, `db list|rows`, `search`) need only one loaded Notion tab: a page
+2. **Reads** (`blocks`, `read`, `image list|read`, `file list|download`, `db list|rows`, `search`) need only one loaded Notion tab: a page
    given by URL or id is read through the API even when no tab shows it. **Writes and UI commands** need the
    page open in the tab Notion **shows** (a background tab has no layout and does not take keys; the command
    says so). `notionctl open <url|id>` loads a page into the blank tab
@@ -49,6 +50,8 @@ mouse and the system clipboard are not touched.** It does not use the public Not
 | `notionctl read <page> [--visible]` | read | Page as Markdown (tables as Markdown tables, links, code languages, sub-pages with URLs, databases with views) |
 | `notionctl image list <page>` | read | Image blocks: shown size and file name |
 | `notionctl image read <page> [n\|id] [-o file] [--capture]` | read | Download the original file (png/jpg/gif/webp, real pixel size); `--capture` screen-captures the rendered image instead (shown tab only). Then open the file with Read |
+| `notionctl file list <page>` | read | Downloadable blocks (file, pdf, video, audio, image) with number, type, name, size; `(external)` marks links to other sites |
+| `notionctl file download <page> <n\|id>... \| --all [-o file\|dir]` | read | Save the original files. Notion uploads go through a signed URL and stream to disk (a 250 MB video takes about a minute); several files or a dir `-o` keep their names. Existing files are never overwritten |
 | `notionctl screenshot <page> [-o file.png]` | read | Capture the visible page |
 | `notionctl db list <page>` | read | Databases on the page: layout, rows, views (`*` = active; rows and `*` only when the shown tab renders it) |
 | `notionctl db rows <page> [--db N] [--view <name>] [--limit N]` | read | Every row of the active (or named) view with its view's filter and sort, through the API: visible properties as columns (people as names, relations as titles, dates, times); board: cards per group. Default limit 100. Formula/rollup values are computed by the app and come out empty |
@@ -81,6 +84,7 @@ mouse and the system clipboard are not touched.** It does not use the public Not
 - Run commands one at a time on a page (each one clicks and types inside it). Do not run them while the
   user is typing in the same Notion tab.
 - After `image read`, open the PNG with Read to look at it.
+- `file download` writes to `~/Downloads/` by default; tell the user the saved path. For large videos, say the size before starting.
 - Only touch the pages the user asked about. Other open tabs (personal pages) are visible to CDP; do not read them.
 
 ## Limits
@@ -129,6 +133,8 @@ notionctl file add ctl ./a.pdf --after "Block C" --yes   # PDF를 파일 블럭�
 notionctl delete ctl a.pdf --yes                   # 블럭 삭제
 notionctl move ctl "Block C" up --yes              # 블럭 위로 한 칸
 notionctl image read ctl 1                         # 사진 1번 원본 파일 → Read로 보기
+notionctl file list ctl                            # 첨부 파일·영상·PDF 목록
+notionctl file download ctl 2 3 -o ~/Desktop/      # 2·3번 파일 원본 저장 (--all 이면 전부)
 notionctl db view ctl "By Status"                  # DB 뷰 전환
 notionctl db sort ctl "Due date" desc --yes        # 최신순 정렬(공유 뷰 변경)
 notionctl db rows ctl                              # 지금 뷰의 행
